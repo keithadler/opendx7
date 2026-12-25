@@ -1,41 +1,46 @@
 # OpenDX7
 
-**Version 1.3**
+**Version 2.0**
 
-A browser-based Yamaha DX7 FM synthesizer. No plugins, no installs — just open and play.
+A Yamaha DX7 in your browser. No plugins, no installs, no accounts: open it and play.
 
 ### ▶ [Play now](https://keithadler.github.io/opendx7/)
 
-Built with the Web Audio API. Verified against the [Dexed/msfa](https://github.com/asb2m10/dexed) open-source DX7 engine for accuracy.
+![OpenDX7 playing a C major chord](docs/screenshot.jpg)
+
+Built on the Web Audio API with no dependencies. Checked against the [Dexed/msfa](https://github.com/asb2m10/dexed) open-source DX7 engine for accuracy.
 
 Created by Keith Adler.
 
-## Features
+## What it does
 
-**Synthesis engine**
-- 6-operator FM (phase modulation) matching the DX7's YM21280 OPS chip
-- All 32 algorithms with bus-based routing ported from Dexed's algorithm table
-- 4-stage rate/level envelopes with Dexed-accurate qrate formula and scaleoutlevel curves
-- Per-sample recursive feedback matching Dexed's compute_fb (levels 1–7)
-- Output level, velocity, and keyboard scaling combined in the log domain
-- 16-voice polyphony with voice stealing
+**Sound**
+- Six-operator FM with all 32 algorithms, routed as Dexed routes them
+- Envelopes, output levels, velocity, key scaling and feedback on Dexed's curves
+- 16 voices, or mono with legato and glide
+- Sample-accurate arpeggiator on the audio thread: five patterns, up to four octaves, latch
+- Stereo chorus, ping-pong delay and reverb, each adjustable, with eleven presets
 
-**Patch compatibility**
-- Loads real DX7 SysEx bank files (.SYX, 32-voice bulk dump)
-- Correct packed voice parsing (128 bytes per voice)
-- 32 custom built-in patches (original designs, not copies of DX7 ROM)
+**See it work**
+- The algorithm is drawn live. Each operator lights up as it sounds, and the carriers land on the output waveform
+- Click an operator to edit it, drag it sideways to change its level, double-click to mute it
+- Drag envelope points directly. Edits are heard on notes you are already holding
+- Chord, key and next-chord suggestions while you play
 
-**Performance controls**
-- On-screen pitch bend wheel (spring-return) and mod wheel
-- MIDI input with velocity, sustain pedal, pitch bend, mod wheel, aftertouch
-- Computer keyboard mapping (A–L and Z–M rows)
+**Patches**
+- 32 original built-in voices
+- Opens real `.SYX` files: 32-voice banks and single voices. Drop one anywhere on the page
+- Exports the whole bank as a standard `.SYX`, readable by a DX7 or Dexed
+- **Store** keeps your own voices in this browser
+- **Share** copies a link that contains the entire sound. Nothing is uploaded
+- **Invent** makes a new sound, **Mutate** makes a relative of the current one, and **Undo** goes back
 
-**UI**
-- SVG arc knobs with drag, scroll, and double-click reset
-- High-DPI envelope and algorithm visualizations
-- Real-time waveform, peak/RMS meters, voice activity
-- Chord and key detection with rolling history
-- Effects presets (reverb, delay, shimmer, etc.)
+**Play**
+- MIDI in: velocity, sustain, pitch bend, mod wheel, aftertouch, program change
+- Multi-touch keyboard: strike nearer the front edge to play harder, slide to glide across keys
+- Record what you play to a WAV file
+- Plays any `.MID` file you drop on it
+- Works on phones and tablets, and offline once loaded
 
 ## Quick start
 
@@ -43,43 +48,48 @@ Created by Keith Adler.
 python3 -m http.server 8080
 ```
 
-Open http://localhost:8080. Select a sound and play.
+Open http://localhost:8080 and play.
 
-## Loading DX7 patches
+## Keyboard
 
-Click **LOAD SYX** and select any standard DX7 32-voice SysEx bank file. Thousands of .SYX banks are available online. Standard factory cartridge dumps load out of the box.
+| Keys | Action |
+|------|--------|
+| A S D F G H J K L ; ' | White keys from C4 |
+| W E T Y U O P | Black keys from C#4 |
+| Z X C V B N M | White keys from C3 |
+| − and = | Octave down, up |
+| ← and → | Previous, next voice (or adjust the focused control) |
+| Ctrl or Cmd + Z | Undo |
 
-## Keyboard mapping
-
-| Keys | Notes |
-|------|-------|
-| A S D F G H J K L | C4 – C5 (white keys) |
-| W E T Y U O P | C#4 – B4 (black keys) |
-| Z X C V B N M | C3 – B3 |
+Double-click any control to reset it. Hold Shift while dragging for fine adjustment.
 
 ## Architecture
 
 ```
-index.html          — UI shell
-js/dx7-processor.js — AudioWorklet: FM engine, envelopes, algorithms
-js/dx7-patch.js     — Patch structures, SysEx parser, built-in patches
-js/main.js          — UI wiring, audio context, MIDI, chord detection
-js/knob.js          — SVG knob component
-js/env-display.js   — Envelope canvas renderer
-js/algo-display.js  — Algorithm diagram renderer
-css/style.css       — Styles
-test/               — Engine and patch test suites (833 tests)
+index.html               the panel
+css/style.css            styles
+js/main.js               state, controls and wiring
+js/dx7-processor.js      AudioWorklet: FM engine, voices, arpeggiator
+js/dx7-patch.js          patch structures, SysEx reading and writing, built-in voices
+js/audio.js              effects, limiter, recording
+js/recorder-processor.js AudioWorklet: captures the output
+js/algo-display.js       live algorithm diagram and chart
+js/env-display.js        draggable envelopes
+js/param.js              data-entry fader
+js/keyboard.js           on-screen keyboard
+js/lcd.js                dot-matrix display
+js/generate.js           Invent and Mutate
+js/share.js              patch links
+js/midi-player.js        MIDI file player
+js/chord-detect.js       chord and key detection
+sw.js                    offline support
+test/                    test suites
 ```
 
 ## Tests
 
 ```
-node test/operator-vs-dexed.js  # 9 Dexed reference comparison tests
-node test/dx7-engine-test.js    # 132 engine tests
-node test/algo-test.js          # 224 algorithm routing tests
-node test/patch-test.js         # 211 patch tests
-node test/sysex-test.js         # 229 SysEx roundtrip tests
-node test/e2e-test.js           # 28 end-to-end tests
+for t in test/*.js; do node "$t" || break; done
 ```
 
 ## References
@@ -89,6 +99,25 @@ node test/e2e-test.js           # 28 end-to-end tests
 - [ajxs DX7 technical analysis](https://ajxs.me/blog/Yamaha_DX7_Technical_Analysis.html)
 
 ## Changelog
+
+#### Version 2.0
+- New interface, modelled on the original panel: 32 voice buttons, a dot-matrix LCD, a live algorithm diagram and an algorithm chart. The old layout ran off the side of a 1440-pixel window and did not fit a phone at all.
+- The engine uses about a quarter of the CPU it did (16 voices: 19.9% of one core before, 4.8% after, measured in Node). Its output is sample-for-sample identical on all 32 built-in voices.
+- Mono now works. The button was there, but it was not connected to anything.
+- Glide starts from the last note played. It used to start from whatever pitch the assigned voice had last held.
+- Fixed LFO delay running 64 times too slow, the counterpart of the LFO speed bug fixed in 0.2.
+- Editing a patch changes notes that are already sounding.
+- Taking over a voice, or changing patch, fades the old sound over 64 samples instead of cutting it. Released voices are taken before held ones.
+- A voice ends when its carriers do. A modulator with a long release could hold a silent voice open.
+- Muting an operator no longer writes zero into the patch, where it could be saved.
+- The mod wheel now adds vibrato on every built-in voice except INIT VOICE. Most had a pitch sensitivity of zero, so it did nothing.
+- Ping-pong delay is stereo. Effects are individually adjustable.
+- Reads single-voice `.SYX` files, and refuses files that are not DX7 dumps instead of loading noise.
+- Export writes your whole bank. It used to write one voice and 31 blanks.
+- A key released while audio was still starting no longer leaves a note stuck, nor does switching windows while holding one.
+- Removed the last external requests: a keyboard script from another site, and web fonts.
+- Added the arpeggiator, WAV recording, patch links, Invent, Mutate, Undo, stored voices, MIDI file playback and offline support.
+- Added `test/features-test.js`.
 
 #### Version 1.1
 - Fixed 13 built-in patches whose operators sat at the wrong indices for their algorithm after the v1.0 operator-order migration — modulation chains were dead or carriers played at modulator levels (FM Bass, Synth Bass, FM Brass, Soft Brass, String Pad, Warm Strings, Flute Tone, Reed Pipe, Synth Lead, Bright Lead, Harpsichord, Choir Pad, Deep Sub Bass, Pluck Bass, Warm Pad, Sync Lead).

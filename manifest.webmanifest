@@ -1,0 +1,9 @@
+{
+  "name": "OpenDX7 — FM Synthesizer",
+  "short_name": "OpenDX7",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#2b2522",
+  "theme_color": "#2b2522",
+  "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }]
+}

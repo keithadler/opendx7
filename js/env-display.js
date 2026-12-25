@@ -1,135 +1,94 @@
 // OpenDX7 — FM Synthesizer (MIT License)
 // Copyright (c) 2026 Keith Adler
-// DX7 Envelope visualization — high-DPI aware
+// Envelope editor. Drag a point: sideways for its rate, up and down for its
+// level. The gap between points 3 and 4 is the key being held.
+import { fitCanvas, watchCanvas } from './canvas-fit.js';
 
-import { fitCanvas } from './canvas-fit.js';
+const PAD = 12;
 
-// Returns null when the element has no box yet, so the caller declines to draw
-// rather than baking a wrong size into the backing store.
-function setupHiDPI(canvas) {
-  return fitCanvas(canvas);
-}
+export function createEnvelope(canvas, { read, write, begin, color, bipolar }) {
+  let points = [], drag = null, hover = -1;
 
-export function drawEnvelope(canvas, r1, r2, r3, r4, l1, l2, l3, l4) {
-  const fit = setupHiDPI(canvas);
-  if (!fit) return;
-  const { ctx, w, h } = fit;
-  const pad = 8;
-
-  // Background
-  ctx.fillStyle = '#0a0a0a';
-  ctx.fillRect(0, 0, w, h);
-
-  // Grid lines
-  ctx.strokeStyle = '#1a1a1a';
-  ctx.lineWidth = 0.5;
-  for (let i = 1; i <= 3; i++) {
-    const y = pad + (h - 2 * pad) * i / 4;
-    ctx.beginPath(); ctx.moveTo(pad, y); ctx.lineTo(w - pad, y); ctx.stroke();
+  function geometry(w, h) {
+    const { rates, levels } = read();
+    const inner = w - PAD * 2, hold = inner * 0.12, seg = (inner - hold) / 4;
+    const y = (l) => PAD + (h - PAD * 2) * (1 - l / 99);
+    let x = PAD;
+    points = [{ x, y: y(bipolar ? levels[3] : 0) }];
+    for (let i = 0; i < 4; i++) {
+      if (i === 3) x += hold;
+      x += 6 + (seg - 6) * (1 - rates[i] / 99);
+      points.push({ x, y: y(levels[i]) });
+    }
+    return { seg, off: points[3].x + hold };
   }
 
-  const rateToTime = (r) => Math.max(0.02, 1.0 - r / 99.0);
-  const levelToY = (l) => pad + (h - 2 * pad) * (1 - l / 99.0);
+  function draw() {
+    const fit = fitCanvas(canvas);
+    if (!fit) return;
+    const { ctx, w, h } = fit, { off } = geometry(w, h);
+    const path = [points[0], points[1], points[2], points[3], { x: off, y: points[3].y }, points[4]];
+    const base = bipolar ? PAD + (h - PAD * 2) * (1 - 50 / 99) : h - PAD;
 
-  const times = [rateToTime(r1), rateToTime(r2), rateToTime(r3), rateToTime(r4)];
-  const totalTime = times.reduce((a, b) => a + b, 0);
-  const usableW = w - 2 * pad;
+    ctx.strokeStyle = '#3d342f'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(0, base); ctx.lineTo(w, base); ctx.stroke();
+    ctx.setLineDash([2, 4]);
+    ctx.beginPath(); ctx.moveTo(off, 0); ctx.lineTo(off, h); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = '#a4968a'; ctx.font = '11px "Helvetica Neue", Helvetica, Arial, sans-serif';
+    ctx.textAlign = 'left'; ctx.fillText('key off', off + 5, h - 3);
 
-  const points = [{ x: pad, y: levelToY(0) }];
-  let x = pad;
-  const levels = [l1, l2, l3, l4];
-  for (let i = 0; i < 4; i++) {
-    x += (times[i] / totalTime) * usableW;
-    points.push({ x, y: levelToY(levels[i]) });
-  }
-
-  // Filled area under curve
-  ctx.beginPath();
-  ctx.moveTo(points[0].x, h - pad);
-  for (const p of points) ctx.lineTo(p.x, p.y);
-  ctx.lineTo(points[points.length - 1].x, h - pad);
-  ctx.closePath();
-  ctx.fillStyle = 'rgba(68, 170, 255, 0.08)';
-  ctx.fill();
-
-  // Envelope line
-  ctx.strokeStyle = '#4af';
-  ctx.lineWidth = 2;
-  ctx.lineJoin = 'round';
-  ctx.lineCap = 'round';
-  ctx.beginPath();
-  ctx.moveTo(points[0].x, points[0].y);
-  for (let i = 1; i < points.length; i++) ctx.lineTo(points[i].x, points[i].y);
-  ctx.stroke();
-
-  // Points
-  for (const p of points) {
+    ctx.beginPath(); ctx.moveTo(path[0].x, base);
+    for (const p of path) ctx.lineTo(p.x, p.y);
+    ctx.lineTo(points[4].x, base); ctx.closePath();
+    ctx.globalAlpha = 0.18; ctx.fillStyle = color; ctx.fill(); ctx.globalAlpha = 1;
     ctx.beginPath();
-    ctx.arc(p.x, p.y, 3.5, 0, Math.PI * 2);
-    ctx.fillStyle = '#4af';
-    ctx.fill();
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, 1.5, 0, Math.PI * 2);
-    ctx.fillStyle = '#fff';
-    ctx.fill();
+    for (const p of path) ctx.lineTo(p.x, p.y);
+    ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.lineJoin = 'round'; ctx.stroke();
+
+    for (let i = 1; i < 5; i++) {
+      const on = drag ? drag.i === i : hover === i;
+      ctx.beginPath(); ctx.arc(points[i].x, points[i].y, on ? 7 : 5, 0, 7);
+      ctx.fillStyle = on ? '#fff' : color; ctx.fill();
+      ctx.strokeStyle = '#171311'; ctx.lineWidth = 2; ctx.stroke();
+    }
   }
 
-  // Labels
-  ctx.fillStyle = '#556';
-  ctx.font = '8px Inter, system-ui, sans-serif';
-  ctx.textAlign = 'center';
-  const labels = ['', 'L1', 'L2', 'L3', 'L4'];
-  for (let i = 1; i < points.length; i++) {
-    ctx.fillText(labels[i], points[i].x, h - 1);
-  }
-}
+  const at = (e) => {
+    const r = canvas.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top, w: r.width, h: r.height };
+  };
+  const nearest = (p) => {
+    let best = 1, d = Infinity;
+    for (let i = 1; i < 5; i++) {
+      const q = Math.hypot(points[i].x - p.x, points[i].y - p.y);
+      if (q < d) { d = q; best = i; }
+    }
+    return best;
+  };
+  const clamp = (v) => Math.max(0, Math.min(99, Math.round(v)));
 
-export function drawPitchEnvelope(canvas, r1, r2, r3, r4, l1, l2, l3, l4) {
-  const fit = setupHiDPI(canvas);
-  if (!fit) return;
-  const { ctx, w, h } = fit;
-  const pad = 6;
-
-  ctx.fillStyle = '#0a0a0a';
-  ctx.fillRect(0, 0, w, h);
-
-  // Center line
-  ctx.strokeStyle = '#1a1a1a';
-  ctx.lineWidth = 0.5;
-  ctx.beginPath(); ctx.moveTo(pad, h / 2); ctx.lineTo(w - pad, h / 2); ctx.stroke();
-
-  const rateToTime = (r) => Math.max(0.02, 1.0 - r / 99.0);
-  const levelToY = (l) => pad + (h - 2 * pad) * (1 - l / 99.0);
-
-  const times = [rateToTime(r1), rateToTime(r2), rateToTime(r3), rateToTime(r4)];
-  const totalTime = times.reduce((a, b) => a + b, 0);
-  const usableW = w - 2 * pad;
-
-  const points = [{ x: pad, y: levelToY(l4) }];
-  let x = pad;
-  const levels = [l1, l2, l3, l4];
-  for (let i = 0; i < 4; i++) {
-    x += (times[i] / totalTime) * usableW;
-    points.push({ x, y: levelToY(levels[i]) });
-  }
-
-  ctx.strokeStyle = '#f84';
-  ctx.lineWidth = 1.5;
-  ctx.lineJoin = 'round';
-  ctx.lineCap = 'round';
-  ctx.beginPath();
-  ctx.moveTo(points[0].x, points[0].y);
-  for (let i = 1; i < points.length; i++) ctx.lineTo(points[i].x, points[i].y);
-  ctx.stroke();
-
-  for (const p of points) {
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, 2.5, 0, Math.PI * 2);
-    ctx.fillStyle = '#f84';
-    ctx.fill();
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, 1, 0, Math.PI * 2);
-    ctx.fillStyle = '#fff';
-    ctx.fill();
-  }
+  canvas.addEventListener('pointerdown', (e) => {
+    const p = at(e), i = nearest(p), { rates, levels } = read();
+    begin();
+    drag = { i, x: p.x, y: p.y, rate: rates[i - 1], level: levels[i - 1] };
+    canvas.setPointerCapture(e.pointerId);
+    e.preventDefault();
+    draw();
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    const p = at(e);
+    if (!drag) { const n = nearest(p); if (n !== hover) { hover = n; draw(); } return; }
+    const { seg } = geometry(p.w, p.h);
+    write(drag.i,
+      clamp(drag.rate - ((p.x - drag.x) / (seg - 6)) * 99),
+      clamp(drag.level - ((p.y - drag.y) / (p.h - PAD * 2)) * 99));
+    draw();
+  });
+  const end = () => { drag = null; draw(); };
+  canvas.addEventListener('pointerup', end);
+  canvas.addEventListener('pointercancel', end);
+  canvas.addEventListener('pointerleave', () => { hover = -1; draw(); });
+  watchCanvas(canvas, draw);
+  return draw;
 }

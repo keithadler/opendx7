@@ -20,7 +20,7 @@ for (let i = 0; i < SINE_TABLE_SIZE; i++) {
 }
 
 function sineLookup(phase) {
-  const idx = ((phase % 1.0 + 1.0) % 1.0) * SINE_TABLE_SIZE;
+  const idx = (phase - Math.floor(phase)) * SINE_TABLE_SIZE;
   const i0 = idx | 0;
   const frac = idx - i0;
   const i1 = (i0 + 1) & (SINE_TABLE_SIZE - 1);
@@ -204,6 +204,15 @@ class DX7Envelope {
     this.inc_ = Math.round(this.inc_ * this.sr_mul);
   }
 
+  // Re-aim a sounding envelope after an edit, without restarting it.
+  update(outlevel, rateScaling) {
+    this.level_ = Math.max(0, this.level_ + ((outlevel - this.outlevel_) << 16));
+    this.outlevel_ = outlevel;
+    this.rate_scaling_ = rateScaling;
+    if (this.stage === 3 && this.down_) this._advance(2); // sustaining: walk to the new L3
+    else if (this.stage < 4) this._advance(this.stage);
+  }
+
   // Returns Dexed's raw level_ (int32, <<16 format)
   // Called once per 64-sample block, matching Dexed's getsample()
   getsample() {
@@ -339,7 +348,8 @@ class DX7GlobalLFO {
     }
     let delayMul = 1.0;
     if (this.delayTime > 0 && this.delayCounter < 1.0) {
-      this.delayCounter += 1.0 / (this.delayTime * sampleRate);
+      // process() runs once per 64-sample block, so step by a block's worth.
+      this.delayCounter += 64 / (this.delayTime * sampleRate);
       if (this.delayCounter > 1.0) this.delayCounter = 1.0;
       delayMul = this.delayCounter;
     }
@@ -476,22 +486,49 @@ class DX7Operator {
     return freq * (Math.pow(2, logOffset / (1 << 24)) - 1);
   }
 
-  noteOn(note, velocity, sampleRate) {
+  // Output level, keyboard scaling and velocity, combined in the log domain.
+  computeOutlevel(note, velocity) {
     let ol = scaleOutLevel(this.outputLevel);
-    const kls = kbdLevelScale(
+    ol += kbdLevelScale(
       note, this.kbdLevelScaleBP,
       this.kbdLevelScaleLD, this.kbdLevelScaleRD,
       this.kbdLevelScaleLC, this.kbdLevelScaleRC
     );
-    ol += kls;
     ol = Math.min(127, Math.max(0, ol));
     ol = ol << 5;
     ol += scaleVelocity(velocity, this.velSensitivity);
-    this.outlevel = Math.max(0, ol);
+    return Math.max(0, ol);
+  }
 
-    const rateOffset = kbdRateScale(note, this.kbdRateScaling);
-    this.envelope.init(this.outlevel, rateOffset, sampleRate);
+  loadParams(d) {
+    this.envelope.setParams(d.egRate1, d.egRate2, d.egRate3, d.egRate4,
+                            d.egLevel1, d.egLevel2, d.egLevel3, d.egLevel4);
+    this.outputLevel = d.outputLevel;
+    this.oscMode = d.oscMode;
+    this.freqCoarse = d.freqCoarse;
+    this.freqFine = d.freqFine;
+    this.detune = d.detune;
+    this.velSensitivity = d.velSensitivity;
+    this.ampModSens = d.ampModSens;
+    this.kbdRateScaling = d.kbdRateScaling;
+    this.kbdLevelScaleBP = d.kbdLevelScaleBP;
+    this.kbdLevelScaleLD = d.kbdLevelScaleLD;
+    this.kbdLevelScaleRD = d.kbdLevelScaleRD;
+    this.kbdLevelScaleLC = d.kbdLevelScaleLC;
+    this.kbdLevelScaleRC = d.kbdLevelScaleRC;
+    this.computeFreq();
+  }
+
+  noteOn(note, velocity, sampleRate) {
+    this.outlevel = this.computeOutlevel(note, velocity);
+    this.envelope.init(this.outlevel, kbdRateScale(note, this.kbdRateScaling), sampleRate);
     this.envelope.keydown(true);
+  }
+
+  // Apply an edit to a note that is already sounding.
+  update(note, velocity) {
+    this.outlevel = this.computeOutlevel(note, velocity);
+    this.envelope.update(this.outlevel, kbdRateScale(note, this.kbdRateScaling));
   }
 
   noteOff() { this.envelope.keydown(false); }
@@ -523,11 +560,16 @@ class DX7Operator {
     return gain;
   }
 
-  // Process one sample with gain interpolation.
-  // gain is the interpolated gain for this sample.
-  processSample(freq, modInput, sampleRate, gain) {
-    const detuneHz = this.getDetuneHz(freq);
-    this.phase += (freq + detuneHz) / sampleRate;
+  // Phase increment per sample, detune included. Computed once per block:
+  // detune needs a log, an exp and a pow, and pitch only moves per block.
+  getPhaseInc(baseFreq, sampleRate) {
+    const freq = this.getFreq(baseFreq);
+    return (freq + this.getDetuneHz(freq)) / sampleRate;
+  }
+
+  // Process one sample. gain is already interpolated for this sample.
+  processSample(inc, modInput, gain) {
+    this.phase += inc;
     if (this.phase >= 1.0) this.phase -= Math.floor(this.phase);
     this.output = sineLookup(this.phase + modInput) * gain;
     return this.output;
@@ -607,11 +649,22 @@ const ALGOS = [
   [0xc1,0x14,0x04,0x04,0x04,0x04],[0xc4,0x04,0x04,0x04,0x04,0x04],
 ];
 
-function processAlgorithm(algo, ops, freqs, feedback, fbScaleIdx, sampleRate, gains) {
+// Scratch buffers. Each is filled and consumed within one call, so the voices
+// can share them; the audio thread should not be feeding the garbage collector.
+const busScratch = [0, 0];
+const hasContents = [true, false, false];
+const incScratch = new Float64Array(6);
+const gain1Scratch = new Float64Array(6);
+const gain2Scratch = new Float64Array(6);
+const gainScratch = new Float64Array(6);
+const voiceScratch = new Float32Array(128);
+
+function processAlgorithm(algo, ops, incs, feedback, fbScaleIdx, gains) {
   const fbScale = FEEDBACK_SCALE[fbScaleIdx];
   const alg = ALGOS[algo];
-  const bus = [0, 0];
-  const hasContents = [true, false, false]; // bus 0 (output) always has content
+  const bus = busScratch;
+  bus[0] = 0; bus[1] = 0;
+  hasContents[1] = false; hasContents[2] = false; // bus 0 (output) always has content
   let out = 0;
   const fbOpIdx = FEEDBACK_OP[algo];
 
@@ -639,7 +692,7 @@ function processAlgorithm(algo, ops, freqs, feedback, fbScaleIdx, sampleRate, ga
       modInput = bus[inBus - 1];
     }
 
-    const opOut = ops[op].processSample(freqs[op], modInput, sampleRate, opGain);
+    const opOut = ops[op].processSample(incs[op], modInput, opGain);
 
     // Write to the operator's destination bus (0 = final output, 1/2 = modulation),
     // adding or overwriting per the OUT_BUS_ADD flag. Modulators that add to an
@@ -681,7 +734,7 @@ class DX7Voice {
     for (let i = 0; i < 6; i++) this.ops.push(new DX7Operator());
     this.pitchEnv = new DX7PitchEnvelope();
     this.feedback = [0, 0];
-    this.note = 0; this.targetNote = 0; this.currentPitch = 0;
+    this.note = 0; this.currentPitch = 0;
     this.velocity = 0; this.active = false;
     this.sustained = false; this.released = false;
     this.algorithm = 0; this.feedbackIdx = 0;
@@ -689,54 +742,45 @@ class DX7Voice {
     this.oscSync = false; this.carrierCount = 1; this.age = 0;
   }
 
-  noteOn(note, velocity, patch) {
-    this.targetNote = note; this.note = note;
-    this.velocity = velocity; this.active = true;
-    this.sustained = false; this.released = false; this.age = 0;
+  loadGlobals(patch) {
     this.algorithm = patch.algorithm;
     this.transpose = patch.transpose;
     this.pitchModSens = patch.pitchModSens;
     this.oscSync = patch.oscSync;
     this.feedbackIdx = patch.feedback;
     this.carrierCount = CARRIER_COUNT[patch.algorithm] || 1;
-
-    if (patch.portamentoTime > 0 && this.currentPitch > 0) {
-    } else {
-      this.currentPitch = note;
-    }
-
-    this.feedback[0] = 0; this.feedback[1] = 0;
-
     this.pitchEnv.setParams(
       patch.pitchEgR1, patch.pitchEgR2, patch.pitchEgR3, patch.pitchEgR4,
       patch.pitchEgL1, patch.pitchEgL2, patch.pitchEgL3, patch.pitchEgL4
     );
+  }
+
+  // glideFrom: pitch to slide in from when portamento is on, or null.
+  noteOn(note, velocity, patch, glideFrom = null) {
+    this.note = note;
+    this.velocity = velocity; this.active = true;
+    this.sustained = false; this.released = false; this.age = 0;
+    this.currentPitch = patch.portamentoTime > 0 && glideFrom !== null ? glideFrom : note;
+    this.feedback[0] = 0; this.feedback[1] = 0;
+    this.loadGlobals(patch);
     this.pitchEnv.init(sampleRate);
 
     for (let i = 0; i < 6; i++) {
       const op = this.ops[i];
-      const d = patch.ops[i];
-      op.envelope.setParams(d.egRate1, d.egRate2, d.egRate3, d.egRate4,
-                            d.egLevel1, d.egLevel2, d.egLevel3, d.egLevel4);
-      op.outputLevel = d.outputLevel;
-      op.oscMode = d.oscMode;
-      op.freqCoarse = d.freqCoarse;
-      op.freqFine = d.freqFine;
-      op.detune = d.detune;
-      op.velSensitivity = d.velSensitivity;
-      op.ampModSens = d.ampModSens;
-      op.kbdRateScaling = d.kbdRateScaling;
-      op.kbdLevelScaleBP = d.kbdLevelScaleBP;
-      op.kbdLevelScaleLD = d.kbdLevelScaleLD;
-      op.kbdLevelScaleRD = d.kbdLevelScaleRD;
-      op.kbdLevelScaleLC = d.kbdLevelScaleLC;
-      op.kbdLevelScaleRC = d.kbdLevelScaleRC;
-      op.computeFreq();
+      op.loadParams(patch.ops[i]);
       if (this.oscSync) op.phase = 0;
-      // Reset gain_out to 0 so the new note fades in from silence
-      // (gain interpolation will smoothly ramp from 0 to the new gain)
+      // Start from silence; gain interpolation ramps up over the first block.
       op.gain_out = 0;
       op.noteOn(note, velocity, sampleRate);
+    }
+  }
+
+  // Apply a patch edit to this voice while it sounds.
+  update(patch) {
+    this.loadGlobals(patch);
+    for (let i = 0; i < 6; i++) {
+      this.ops[i].loadParams(patch.ops[i]);
+      this.ops[i].update(this.note, this.velocity);
     }
   }
 
@@ -751,40 +795,40 @@ class DX7Voice {
     return sum;
   }
 
-  // Process a block of N samples. Returns an array of N output values.
-  processBlock(blockSize, sampleRate, lfoVal, lfo, pitchBend, modWheel, aftertouch, portamentoRate) {
+  // Ramp whatever is sounding down to zero over one block. Used when a voice
+  // ends and when it is stolen, so neither one clicks.
+  renderFade(output, blockSize, sampleRate) {
+    const incs = incScratch, gains = gainScratch;
+    const baseFreq = midiToFreq(this.currentPitch + (this.transpose - 24));
+    for (let i = 0; i < 6; i++) incs[i] = this.ops[i].getPhaseInc(baseFreq, sampleRate);
+    for (let s = 0; s < blockSize; s++) {
+      const fade = 1.0 - s / blockSize;
+      for (let i = 0; i < 6; i++) gains[i] = this.ops[i].gain_out * fade;
+      output[s] = processAlgorithm(this.algorithm, this.ops, incs,
+        this.feedback, this.feedbackIdx, gains);
+    }
+    for (let i = 0; i < 6; i++) this.ops[i].gain_out = 0;
+    this.active = false;
+    return output;
+  }
+
+  // Only carriers decide whether a voice is still playing (Dexed's isPlaying()):
+  // a modulator with a long release makes no sound once its carrier is gone.
+  isPlaying() {
+    const alg = ALGOS[this.algorithm];
+    for (let i = 0; i < 6; i++) {
+      if ((alg[i] & 3) === 0 && this.ops[i].isActive()) return true;
+    }
+    return false;
+  }
+
+  // Render up to 128 samples. The returned buffer is shared: use it before
+  // rendering the next voice.
+  processBlock(blockSize, sampleRate, lfoVal, lfo, pitchBend, modWheel, aftertouch, portamentoRate, opMask = 63) {
     if (!this.active) return null;
     this.age++;
-
-    // Check if any CARRIER envelope is still active (matching Dexed's isPlaying())
-    // Only carriers matter — modulators can be silent without killing the voice
-    let anyCarrierActive = false;
-    for (let i = 0; i < 6; i++) {
-      if (this.ops[i].isActive()) { anyCarrierActive = true; break; }
-    }
-
-    if (!anyCarrierActive) {
-      // Fade out over this block to avoid click
-      const output = new Float32Array(blockSize);
-      const fadeGains = new Float64Array(6);
-      const freqs = new Float64Array(6);
-      const baseFreq = midiToFreq(this.currentPitch + (this.transpose - 24));
-      for (let i = 0; i < 6; i++) freqs[i] = this.ops[i].getFreq(baseFreq);
-
-      for (let s = 0; s < blockSize; s++) {
-        const fade = 1.0 - s / blockSize;
-        for (let i = 0; i < 6; i++) fadeGains[i] = this.ops[i].gain_out * fade;
-        output[s] = processAlgorithm(
-          this.algorithm, this.ops, freqs,
-          this.feedback, this.feedbackIdx,
-          sampleRate, fadeGains
-        ) ;
-      }
-      // Zero out gains so next use starts clean
-      for (let i = 0; i < 6; i++) this.ops[i].gain_out = 0;
-      this.active = false;
-      return output;
-    }
+    const output = voiceScratch;
+    if (!this.isPlaying()) return this.renderFade(output, blockSize, sampleRate);
 
     // Portamento
     if (portamentoRate > 0 && Math.abs(this.currentPitch - this.note) > 0.01) {
@@ -800,39 +844,82 @@ class DX7Voice {
     const pitchSemitones = this.pitchEnv.getsample();
     const lfoPitch = lfo.getPitchMod(lfoVal, this.pitchModSens, modWheel + aftertouch);
     const transNote = this.currentPitch + (this.transpose - 24);
-    const totalPitch = transNote + pitchSemitones + lfoPitch + pitchBend;
-    const baseFreq = midiToFreq(totalPitch);
+    const baseFreq = midiToFreq(transNote + pitchSemitones + lfoPitch + pitchBend);
 
-    const freqs = new Float64Array(6);
-    for (let i = 0; i < 6; i++) freqs[i] = this.ops[i].getFreq(baseFreq);
-
-    // Update envelopes and compute gains (once per block)
-    const gain1 = new Float64Array(6); // previous gain
-    const gain2 = new Float64Array(6); // new gain
+    const incs = incScratch, gain1 = gain1Scratch, gain2 = gain2Scratch, gains = gainScratch;
     for (let i = 0; i < 6; i++) {
-      gain1[i] = this.ops[i].gain_out;
-      const lfoAmp = lfo.getAmpModReduction(lfoVal, this.ops[i].ampModSens);
-      gain2[i] = this.ops[i].updateGain(lfoAmp);
-      this.ops[i].gain_out = gain2[i];
+      const op = this.ops[i];
+      incs[i] = op.getPhaseInc(baseFreq, sampleRate);
+      gain1[i] = op.gain_out;
+      const g = op.updateGain(lfo.getAmpModReduction(lfoVal, op.ampModSens));
+      gain2[i] = op.gain_out = (opMask >> i) & 1 ? g : 0;
     }
 
     // Render block with per-sample gain interpolation
-    const output = new Float32Array(blockSize);
-    const gains = new Float64Array(6);
     for (let s = 0; s < blockSize; s++) {
       const t = (s + 1) / blockSize;
-      for (let i = 0; i < 6; i++) {
-        gains[i] = gain1[i] + (gain2[i] - gain1[i]) * t;
-      }
-      let out = processAlgorithm(
-        this.algorithm, this.ops, freqs,
-        this.feedback, this.feedbackIdx,
-        sampleRate, gains
-      );
-      output[s] = out ;
+      for (let i = 0; i < 6; i++) gains[i] = gain1[i] + (gain2[i] - gain1[i]) * t;
+      output[s] = processAlgorithm(this.algorithm, this.ops, incs,
+        this.feedback, this.feedbackIdx, gains);
     }
-
     return output;
+  }
+}
+
+// ── Arpeggiator ──
+// Lives on the audio thread so its clock does not depend on browser timers,
+// which jitter and are throttled in background tabs.
+class Arpeggiator {
+  constructor(play, stop) {
+    this.play = play; this.stop = stop;
+    this.on = false; this.mode = 'up'; this.rate = 8; this.octaves = 1;
+    this.gate = 0.6; this.latch = false;
+    this.held = [];        // { note, velocity } in the order pressed
+    this.down = new Set(); // keys physically held
+    this.current = null; this.step = 0; this.clock = 0;
+  }
+  set(cfg) {
+    const wasOn = this.on;
+    Object.assign(this, cfg);
+    if (wasOn && !this.on) this.clear();
+    if (!this.latch) this.held = this.held.filter(h => this.down.has(h.note));
+  }
+  clear() { this._stopCurrent(); this.held = []; this.down.clear(); this.step = 0; }
+  noteOn(note, velocity) {
+    // With latch, a fresh chord replaces the one that is ringing on.
+    if (this.latch && this.down.size === 0) { this.held = []; }
+    if (this.held.length === 0) { this.step = 0; this.clock = 1; } // sound at once
+    this.down.add(note);
+    if (!this.held.some(h => h.note === note)) this.held.push({ note, velocity });
+  }
+  noteOff(note) {
+    this.down.delete(note);
+    if (!this.latch) this.held = this.held.filter(h => h.note !== note);
+  }
+  _stopCurrent() { if (this.current !== null) { this.stop(this.current); this.current = null; } }
+  sequence() {
+    const base = this.mode === 'played' ? this.held : [...this.held].sort((a, b) => a.note - b.note);
+    const seq = [];
+    for (let o = 0; o < this.octaves; o++) {
+      for (const h of base) if (h.note + 12 * o < 128) seq.push({ note: h.note + 12 * o, velocity: h.velocity });
+    }
+    if (this.mode === 'down') seq.reverse();
+    else if (this.mode === 'updown' && seq.length > 2) seq.push(...seq.slice(1, -1).reverse());
+    return seq;
+  }
+  tick(seconds) {
+    if (!this.on) return;
+    this.clock += seconds * this.rate;
+    if (this.current !== null && this.clock >= this.gate) this._stopCurrent();
+    if (this.clock < 1) return;
+    this.clock %= 1;
+    this._stopCurrent();
+    const seq = this.sequence();
+    if (!seq.length) { this.clock = 1; return; }
+    const i = this.mode === 'random' ? Math.floor(Math.random() * seq.length) : this.step % seq.length;
+    this.step++;
+    this.current = seq[i].note;
+    this.play(seq[i].note, seq[i].velocity);
   }
 }
 
@@ -851,14 +938,46 @@ class DX7Processor extends AudioWorkletProcessor {
     this.modWheel = 0;
     this.aftertouch = 0;
     this.portamentoTime = 0;
-    this.portamentoMode = 0;
+    this.mono = false;
+    this.monoStack = [];      // held notes in mono mode, latest last
+    this.lastNote = null;     // where the next glide starts
+    this.opMask = 63;         // bit i set = ops[i] audible
+    this.fadeTail = new Float32Array(64); // stolen voices, fading out
+    this.hasTail = false;
+    this.telemetry = false;
+    this.quantum = 0;
+    this.arp = new Arpeggiator(
+      (note, velocity) => {
+        this._noteOn(note, velocity);
+        if (this.telemetry) this.port.postMessage({ type: 'arpNote', note, on: true });
+      },
+      (note) => {
+        this._noteOff(note);
+        if (this.telemetry) this.port.postMessage({ type: 'arpNote', note, on: false });
+      }
+    );
 
     this.port.onmessage = (e) => {
       const msg = e.data;
       switch (msg.type) {
-        case 'noteOn': this._noteOn(msg.note, msg.velocity); break;
-        case 'noteOff': this._noteOff(msg.note); break;
-        case 'patch': this._setPatch(msg.patch); break;
+        case 'noteOn':
+          if (this.arp.on && !msg.direct) this.arp.noteOn(msg.note, msg.velocity);
+          else this._noteOn(msg.note, msg.velocity);
+          break;
+        case 'noteOff':
+          if (this.arp.on && !msg.direct) this.arp.noteOff(msg.note);
+          else this._noteOff(msg.note);
+          break;
+        // live: carry the edit into notes that are already sounding
+        case 'patch': this._setPatch(msg.patch, msg.live); break;
+        case 'arp':
+          // Notes held across the switch belong to the old mode; let them go.
+          if ('on' in msg.value && !!msg.value.on !== this.arp.on) this._releaseAll();
+          this.arp.set(msg.value);
+          break;
+        case 'opMask': this.opMask = msg.value; break;
+        case 'telemetry': this.telemetry = msg.value; break;
+        case 'fadeAll': this._fadeAll(); break;
         case 'sustain': this._sustain(msg.value); break;
         case 'pitchBend': this._pitchBend(msg.value); break;
         case 'modWheel': this.modWheel = msg.value / 127.0; break;
@@ -868,15 +987,17 @@ class DX7Processor extends AudioWorkletProcessor {
     };
   }
 
-  _setPatch(patch) {
+  _setPatch(patch, live = false) {
     this.patch = patch;
     this.lfo.setParams(
       patch.lfoSpeed, patch.lfoDelay, patch.lfoWave, patch.lfoSync,
       patch.lfoPitchModDepth, patch.lfoAmpModDepth
     );
     this.portamentoTime = patch.portamentoTime || 0;
-    this.portamentoMode = patch.portamentoMode || 0;
+    const mono = !!patch.mono;
+    if (mono !== this.mono) { this.mono = mono; this._fadeAll(); }
     this.pitchBendRange = patch.pitchBendRange ?? 2; // 0 (no bend) is valid
+    if (live) for (const v of this.voices) if (v.active) v.update(patch);
   }
 
   _pitchBend(value) {
@@ -885,24 +1006,64 @@ class DX7Processor extends AudioWorkletProcessor {
 
   _noteOn(note, velocity) {
     if (!this.patch) return;
-    let voice = null, quietest = null, quietestAmp = Infinity;
+    if (this.mono) {
+      this.monoStack = this.monoStack.filter(h => h !== note);
+      this.monoStack.push(note);
+      const v = this.voices.find(x => x.active && !x.released);
+      if (v) { // legato: move the sounding note, leave its envelopes alone
+        v.note = note; v.sustained = false; this.lastNote = note;
+        return;
+      }
+    }
+    // Free voice first, then the quietest released one, then the quietest.
+    let voice = null, best = Infinity;
     for (const v of this.voices) {
       if (!v.active) { voice = v; break; }
-      const amp = v.getAmplitude();
-      if (amp < quietestAmp) { quietestAmp = amp; quietest = v; }
+      const cost = v.getAmplitude() + (v.released ? 0 : 1000);
+      if (cost < best) { best = cost; voice = v; }
     }
-    if (!voice) voice = quietest;
+    if (voice.active) this._fadeVoice(voice);
     this.lfo.noteOn();
-    voice.noteOn(note, velocity, this.patch);
+    voice.noteOn(note, velocity, this.patch, this.lastNote);
+    this.lastNote = note;
   }
 
   _noteOff(note) {
+    if (this.mono) {
+      this.monoStack = this.monoStack.filter(h => h !== note);
+      const v = this.voices.find(x => x.active && !x.released && x.note === note);
+      if (v && this.monoStack.length) { // fall back to the key still held
+        v.note = this.lastNote = this.monoStack[this.monoStack.length - 1];
+        return;
+      }
+    }
     for (const v of this.voices) {
       if (v.active && v.note === note && !v.released) {
         if (this.sustainPedal) { v.sustained = true; }
         else { v.noteOff(); v.released = true; }
       }
     }
+  }
+
+  // Move a voice's last few samples into the tail, freeing it immediately.
+  _fadeVoice(v) {
+    const tail = v.renderFade(voiceScratch, 64, sampleRate);
+    for (let i = 0; i < 64; i++) this.fadeTail[i] += tail[i];
+    this.hasTail = true;
+  }
+
+  _releaseAll() {
+    this.monoStack = [];
+    for (const v of this.voices) {
+      if (v.active && !v.released) { v.noteOff(); v.released = true; v.sustained = false; }
+    }
+  }
+
+  _fadeAll() {
+    this.arp.clear();
+    this.monoStack = [];
+    this.lastNote = null;
+    for (const v of this.voices) if (v.active) this._fadeVoice(v);
   }
 
   _sustain(on) {
@@ -917,6 +1078,9 @@ class DX7Processor extends AudioWorkletProcessor {
   _panic() {
     this.sustainPedal = false; this.pitchBend = 0;
     this.modWheel = 0; this.aftertouch = 0;
+    this.arp.clear();
+    this.monoStack = []; this.lastNote = null;
+    this.fadeTail.fill(0); this.hasTail = false;
     for (const v of this.voices) {
       v.active = false; v.sustained = false; v.released = false;
       for (const op of v.ops) {
@@ -944,6 +1108,7 @@ class DX7Processor extends AudioWorkletProcessor {
 
       // LFO: compute once per block
       const lfoVal = this.lfo.process(sr);
+      this.arp.tick(blockSize / sr);
 
       // Render each active voice for this block
       for (let s = blockStart; s < blockEnd; s++) channel[s] = 0;
@@ -951,12 +1116,17 @@ class DX7Processor extends AudioWorkletProcessor {
       for (const voice of this.voices) {
         if (!voice.active) continue;
         const voiceBlock = voice.processBlock(blockSize, sr, lfoVal, this.lfo,
-          this.pitchBend, this.modWheel, this.aftertouch, portRate);
+          this.pitchBend, this.modWheel, this.aftertouch, portRate, this.opMask);
         if (voiceBlock) {
           for (let s = 0; s < blockSize; s++) {
             channel[blockStart + s] += voiceBlock[s] * this.masterVolume;
           }
         }
+      }
+
+      if (this.hasTail) {
+        for (let s = 0; s < blockSize; s++) channel[blockStart + s] += this.fadeTail[s] * this.masterVolume;
+        this.fadeTail.fill(0); this.hasTail = false;
       }
 
       // Soft limit to prevent harsh digital clipping
@@ -967,7 +1137,20 @@ class DX7Processor extends AudioWorkletProcessor {
     }
 
     for (let ch = 1; ch < output.length; ch++) output[ch].set(channel);
+    if (this.telemetry && ++this.quantum % 8 === 0) this._report();
     return true;
+  }
+
+  // What the panel draws: the loudest gain per operator, and voices in use.
+  _report() {
+    const levels = [0, 0, 0, 0, 0, 0];
+    let voices = 0;
+    for (const v of this.voices) {
+      if (!v.active) continue;
+      voices++;
+      for (let i = 0; i < 6; i++) levels[i] = Math.max(levels[i], v.ops[i].gain_out);
+    }
+    this.port.postMessage({ type: 'levels', levels, voices });
   }
 }
 

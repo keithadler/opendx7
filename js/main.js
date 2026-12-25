@@ -1,915 +1,789 @@
 // OpenDX7 — FM Synthesizer (MIT License)
 // Copyright (c) 2026 Keith Adler
-import { createDefaultPatch, generateFactoryPatches, parseSyxBank } from './dx7-patch.js';
-import { drawAlgorithm } from './algo-display.js';
-import { drawEnvelope, drawPitchEnvelope } from './env-display.js';
-import { watchCanvas, sizeCanvasOnly } from './canvas-fit.js';
-import { initKnobs, setKnobValue } from './knob.js';
+// The panel: state, controls, and what is wired to what.
+import { generateFactoryPatches, parseSyxBank, packBank, packVoice, unpackVoice } from './dx7-patch.js';
+import * as audio from './audio.js';
+import { drawStage, drawThumb, topology, pitchText } from './algo-display.js';
+import { createEnvelope } from './env-display.js';
+import { createParam } from './param.js';
+import { createKeyboard } from './keyboard.js';
+import { createLcd } from './lcd.js';
 import { MidiPlayer } from './midi-player.js';
-import { setAudioLevel } from './ui-fx.js';
-import { activeNotes, recordNoteOn, updateChordDisplay, clearHarmonyState } from './chord-detect.js';
+import { randomPatch, mutatePatch } from './generate.js';
+import { patchToHash, hashToPatch } from './share.js';
+import { activeNotes, recordNoteOn, updateChordDisplay } from './chord-detect.js';
 
-// Export a single patch as a minimal SysEx file (single voice dump)
-function exportPatchAsSyx(patch) {
-  // Pack as a 32-voice bank with the patch in slot 1, rest as INIT
-  const data = new Uint8Array(4104);
-  // SysEx header: F0 43 00 09 20 00
-  data[0] = 0xF0; data[1] = 0x43; data[2] = 0x00; data[3] = 0x09;
-  data[4] = 0x20; data[5] = 0x00;
+const $ = (id) => document.getElementById(id);
+const on = (id, type, fn) => $(id).addEventListener(type, fn);
+const press = (el, state) => el.setAttribute('aria-pressed', !!state);
 
-  // Pack the patch into slot 0 (128 bytes)
-  packVoice(data, 6, patch);
-
-  // Fill remaining 31 slots with INIT voice
-  const init = createDefaultPatch();
-  for (let v = 1; v < 32; v++) packVoice(data, 6 + v * 128, init);
-
-  // Checksum
-  let sum = 0;
-  for (let i = 6; i < 4102; i++) sum += data[i];
-  data[4102] = (-sum) & 0x7F;
-  data[4103] = 0xF7;
-  return data;
-}
-
-function packVoice(data, offset, patch) {
-  for (let opIdx = 0; opIdx < 6; opIdx++) {
-    // ops[] is in msfa/Dexed order (ops[0] = OP6), which is also the packed
-    // SysEx order (OP6 first), so opIdx maps straight through.
-    const op = patch.ops[opIdx];
-    const o = offset + opIdx * 17;
-    data[o+0] = op.egRate1 & 0x7F;
-    data[o+1] = op.egRate2 & 0x7F;
-    data[o+2] = op.egRate3 & 0x7F;
-    data[o+3] = op.egRate4 & 0x7F;
-    data[o+4] = op.egLevel1 & 0x7F;
-    data[o+5] = op.egLevel2 & 0x7F;
-    data[o+6] = op.egLevel3 & 0x7F;
-    data[o+7] = op.egLevel4 & 0x7F;
-    data[o+8] = (op.kbdLevelScaleBP || 0) & 0x7F;
-    data[o+9] = (op.kbdLevelScaleLD || 0) & 0x7F;
-    data[o+10] = (op.kbdLevelScaleRD || 0) & 0x7F;
-    data[o+11] = ((op.kbdLevelScaleLC || 0) & 0x03) | (((op.kbdLevelScaleRC || 0) & 0x03) << 2);
-    data[o+12] = ((op.kbdRateScaling || 0) & 0x07) | (((op.detune ?? 7) & 0x0F) << 3);
-    data[o+13] = ((op.ampModSens || 0) & 0x03) | (((op.velSensitivity || 0) & 0x07) << 2);
-    data[o+14] = op.outputLevel & 0x7F;
-    data[o+15] = ((op.oscMode || 0) & 0x01) | (((op.freqCoarse ?? 1) & 0x1F) << 1);
-    data[o+16] = (op.freqFine || 0) & 0x7F;
-  }
-  const g = offset + 102;
-  // ?? (not ||): 0 is a legal value for all of these and must survive export
-  data[g+0] = (patch.pitchEgR1 ?? 99) & 0x7F;
-  data[g+1] = (patch.pitchEgR2 ?? 99) & 0x7F;
-  data[g+2] = (patch.pitchEgR3 ?? 99) & 0x7F;
-  data[g+3] = (patch.pitchEgR4 ?? 99) & 0x7F;
-  data[g+4] = (patch.pitchEgL1 ?? 50) & 0x7F;
-  data[g+5] = (patch.pitchEgL2 ?? 50) & 0x7F;
-  data[g+6] = (patch.pitchEgL3 ?? 50) & 0x7F;
-  data[g+7] = (patch.pitchEgL4 ?? 50) & 0x7F;
-  data[g+8] = (patch.algorithm || 0) & 0x1F;
-  data[g+9] = ((patch.feedback || 0) & 0x07) | ((patch.oscSync ? 1 : 0) << 3);
-  data[g+10] = (patch.lfoSpeed || 0) & 0x7F;
-  data[g+11] = (patch.lfoDelay || 0) & 0x7F;
-  data[g+12] = (patch.lfoPitchModDepth || 0) & 0x7F;
-  data[g+13] = (patch.lfoAmpModDepth || 0) & 0x7F;
-  data[g+14] = ((patch.lfoSync ? 1 : 0) & 0x01) | (((patch.lfoWave || 0) & 0x07) << 1) | (((patch.pitchModSens || 0) & 0x07) << 4);
-  data[g+15] = (patch.transpose ?? 24) & 0x7F;
-  const name = (patch.name || 'INIT VOICE').padEnd(10).substring(0, 10);
-  for (let i = 0; i < 10; i++) data[g+16+i] = name.charCodeAt(i) & 0x7F;
-}
-
-// State
-let audioCtx, dx7Node, analyser, analyserData;
-let dryGain, reverbNode, reverbGain, delayNode, delayFbNode, delayGain;
-// Index into patch.ops[], which uses msfa/Dexed order: ops[5] = OP1 ... ops[0] = OP6.
-// The op tabs carry the same index in data-op, so tab "1" edits ops[5].
-let currentOpIndex = 5;
-let audioReady = false;
-
-// Patches loaded at module level — always available
-let patches = generateFactoryPatches();
-let currentPatch = null; // No sound until user selects one
-
-// The bank above is the one that ships: 32 original patches, ours to give away.
-// Earlier versions fetched Yamaha's ROM1A cartridge from two other people's
-// repositories at load. That was two problems in one. It was not ours to
-// redistribute, and it was not ours to depend on: one of the two URLs is
-// already a 404, so the page was one dead link away from silently changing
-// what it sounds like. Load your own cartridge with LOAD SYX if you have one.
-
-// Find a patch by name, first match wins. Names are normalized so that a
-// cartridge's padded "E.PIANO 1 " matches a plain "E.PIANO 1".
-function findPatchIndex(names) {
-  const norm = (s) => s.toUpperCase().replace(/\s+/g, ' ').trim();
-  for (const want of names) {
-    const i = patches.findIndex((p) => norm(p.name) === norm(want));
-    if (i >= 0) return i;
-  }
-  return 0;
-}
-
-const fxState = { reverbMix:30, reverbDecay:28, delayMix:20, delayTime:340, delayFeedback:35 };
+const DEMOS = [
+  ['gymnopedie1', 'Gymnopédie No. 1 · Crystal Keys', 'Crystal Keys'],
+  ['solace', 'Solace · Elec Piano 1', 'Elec Piano 1'],
+  ['raindrop-prelude', 'Raindrop Prelude · Elec Piano 2', 'Elec Piano 2'],
+  ['prelude-e-minor', 'Prelude in E minor · String Pad', 'String Pad'],
+  ['bach-prelude-c', 'Bach Prelude in C · Harpsichord', 'Harpsichord'],
+  ['maple-leaf-rag', 'Maple Leaf Rag · Clavinet', 'Clavinet'],
+  ['entertainer', 'The Entertainer · Mallet Hit', 'Mallet Hit'],
+  ['prelude-a-major', 'Prelude in A · Soft Mallet', 'Soft Mallet'],
+];
 
 // ============================================================
-// Audio — single init, called on every note, idempotent
+// State. ops[] is in msfa/Dexed order: ops[5] is OP1, ops[0] is OP6.
 // ============================================================
-let audioInitPromise = null;
-
-async function ensureAudio() {
-  if (audioReady) {
-    if (audioCtx.state === 'suspended') await audioCtx.resume();
-    return;
-  }
-  // Single in-flight init: concurrent calls (e.g. two quick keydowns while the
-  // worklet module is still loading) must not build a second audio graph.
-  if (!audioInitPromise) audioInitPromise = initAudioGraph();
-  await audioInitPromise;
-}
-
-async function initAudioGraph() {
-  audioCtx = new AudioContext();
-  await audioCtx.resume();
-  await audioCtx.audioWorklet.addModule('js/dx7-processor.js');
-  dx7Node = new AudioWorkletNode(audioCtx, 'dx7-processor', { outputChannelCount: [2] });
-
-  // ── Audio routing ──
-  // Clean signal path: dx7Node → dryGain → masterBus → limiter → analyser → destination
-  // Effects are send-style off dx7Node, merging at masterBus.
-  // A DynamicsCompressor at the end prevents any clipping from effects.
-  analyser = audioCtx.createAnalyser();
-  analyser.fftSize = 2048;
-  analyserData = new Float32Array(analyser.fftSize);
-
-  // Master bus: everything merges here before the limiter
-  const masterBus = audioCtx.createGain();
-  masterBus.gain.value = 1.0;
-
-  // Safety limiter — prevents effects from causing clipping
-  const limiter = audioCtx.createDynamicsCompressor();
-  limiter.threshold.value = -1;   // engage just below 0 dBFS
-  limiter.knee.value = 0;         // hard knee
-  limiter.ratio.value = 20;       // brick-wall limiting
-  limiter.attack.value = 0.001;   // fast attack
-  limiter.release.value = 0.05;   // quick release
-
-  masterBus.connect(limiter);
-  limiter.connect(analyser);
-  analyser.connect(audioCtx.destination);
-
-  // debug/verification handle
-  window.__opendx7 = { get ctx() { return audioCtx; }, get node() { return dx7Node; } };
-
-  // Dry path
-  dryGain = audioCtx.createGain();
-  dryGain.gain.value = 1.0;
-  dx7Node.connect(dryGain);
-  dryGain.connect(masterBus);
-
-  // Reverb (send from dx7Node, isolated from dry path)
-  try {
-    reverbNode = audioCtx.createConvolver();
-    reverbGain = audioCtx.createGain();
-    reverbGain.gain.value = fxState.reverbMix / 100;
-    reverbNode.buffer = createReverbIR(fxState.reverbDecay / 10);
-    dx7Node.connect(reverbNode);
-    reverbNode.connect(reverbGain);
-    reverbGain.connect(masterBus);
-  } catch(e) { console.warn('Reverb:', e); }
-
-  // Delay (send from dx7Node, isolated from dry path)
-  try {
-    delayNode = audioCtx.createDelay(2.0);
-    delayNode.delayTime.value = fxState.delayTime / 1000;
-    delayFbNode = audioCtx.createGain();
-    // Clamp feedback to prevent runaway — never exceed 0.85
-    delayFbNode.gain.value = Math.min(0.85, fxState.delayFeedback / 100);
-    delayGain = audioCtx.createGain();
-    delayGain.gain.value = fxState.delayMix / 100;
-    const lpf = audioCtx.createBiquadFilter();
-    lpf.type = 'lowpass'; lpf.frequency.value = 4000;
-    dx7Node.connect(delayNode);
-    delayNode.connect(lpf);
-    lpf.connect(delayGain);
-    delayGain.connect(masterBus);
-    lpf.connect(delayFbNode);
-    delayFbNode.connect(delayNode);
-  } catch(e) { console.warn('Delay:', e); }
-
-  // Send patch immediately
-  dx7Node.port.postMessage({ type: 'patch', patch: currentPatch });
-  audioReady = true;
-  startViz();
-}
-
-function createReverbIR(decay) {
-  const sr = audioCtx.sampleRate, len = sr * Math.max(0.5, decay);
-  const buf = audioCtx.createBuffer(2, len, sr);
-  for (let ch = 0; ch < 2; ch++) {
-    const d = buf.getChannelData(ch);
-    for (let i = 0; i < len; i++) d[i] = (Math.random()*2-1) * Math.pow(1-i/len, decay*1.2);
-  }
-  return buf;
-}
-
-function sendPatch() {
-  if (dx7Node && currentPatch) dx7Node.port.postMessage({ type: 'patch', patch: currentPatch });
-}
-
-function noteOn(n, v = 100) {
-  if (!currentPatch) return;
-  activeNotes.add(n);
-  recordNoteOn(n);
-  updateChordDisplay();
-  if (!dx7Node) {
-    ensureAudio().then(() => {
-      dx7Node.port.postMessage({ type: 'patch', patch: currentPatch });
-      dx7Node.port.postMessage({ type: 'noteOn', note: n, velocity: v });
-    });
-    return;
-  }
-  dx7Node.port.postMessage({ type: 'patch', patch: currentPatch });
-  dx7Node.port.postMessage({ type: 'noteOn', note: n, velocity: v });
-}
-
-function noteOff(n) {
-  activeNotes.delete(n);
-  updateChordDisplay();
-  if (!dx7Node) return;
-  dx7Node.port.postMessage({ type: 'noteOff', note: n });
-}
-
-function updateFx(p, v) {
-  fxState[p] = v;
-  if (!audioCtx) return;
-  if (p === 'reverbMix' && reverbGain) reverbGain.gain.value = v / 100;
-  else if (p === 'reverbDecay' && reverbNode) reverbNode.buffer = createReverbIR(v / 10);
-  else if (p === 'delayMix' && delayGain) delayGain.gain.value = v / 100;
-  else if (p === 'delayTime' && delayNode) delayNode.delayTime.value = v / 1000;
-  else if (p === 'delayFeedback' && delayFbNode) delayFbNode.gain.value = Math.min(0.85, v / 100);
-}
-
-// ============================================================
-// Visualizer
-// ============================================================
-let vizOn = false;
-
-function drawGrid(ctx, w, h, label) {
-  ctx.fillStyle = '#080c14'; ctx.fillRect(0, 0, w, h);
-  ctx.strokeStyle = '#1a2030'; ctx.lineWidth = 0.5;
-  for (let i = 1; i < 4; i++) { ctx.beginPath(); ctx.moveTo(0, h*i/4); ctx.lineTo(w, h*i/4); ctx.stroke(); }
-  for (let i = 1; i < 8; i++) { ctx.beginPath(); ctx.moveTo(w*i/8, 0); ctx.lineTo(w*i/8, h); ctx.stroke(); }
-  ctx.strokeStyle = '#1a3050'; ctx.lineWidth = 1;
-  ctx.beginPath(); ctx.moveTo(0, h/2); ctx.lineTo(w, h/2); ctx.stroke();
-  ctx.fillStyle = '#2a4060'; ctx.font = '9px monospace'; ctx.textAlign = 'left';
-  ctx.fillText(label, 4, 11);
-}
-
-function startViz() {
-  if (vizOn) return; vizOn = true;
-  const wC = document.getElementById('waveform-canvas');
-  if (!wC) return;
-  const wX = wC.getContext('2d');
-
-  // Create voice dots
-  const dotsEl = document.getElementById('voice-dots');
-  if (dotsEl) {
-    dotsEl.innerHTML = '';
-    for (let i = 0; i < 16; i++) {
-      const d = document.createElement('div');
-      d.className = 'voice-dot';
-      d.id = `vdot-${i}`;
-      dotsEl.appendChild(d);
-    }
-  }
-
-  (function draw() {
-    requestAnimationFrame(draw);
-    if (!analyser) return;
-    const ww = wC.width, wh = wC.height;
-    analyser.getFloatTimeDomainData(analyserData);
-
-    // Waveform
-    drawGrid(wX, ww, wh, 'WAVEFORM');
-    wX.strokeStyle = '#4af'; wX.lineWidth = 1.5;
-    wX.beginPath();
-    // Auto-scale waveform to fill the canvas
-    let wPeak = 0;
-    for (let i = 0; i < analyserData.length; i++) wPeak = Math.max(wPeak, Math.abs(analyserData[i]));
-    const wScale = wPeak > 0.001 ? 0.9 / wPeak : 1; // fill 90% of height
-
-    const wStep = Math.max(1, Math.floor(analyserData.length / ww));
-    for (let i = 0; i < ww; i++) {
-      const y = (analyserData[i * wStep] * wScale * -0.5 + 0.5) * wh;
-      i === 0 ? wX.moveTo(0, y) : wX.lineTo(i, y);
-    }
-    wX.stroke();
-
-    // Peak and RMS
-    let pk = 0, rmsSum = 0;
-    for (let i = 0; i < analyserData.length; i++) {
-      const a = Math.abs(analyserData[i]);
-      pk = Math.max(pk, a);
-      rmsSum += analyserData[i] * analyserData[i];
-    }
-    const rmsVal = Math.sqrt(rmsSum / analyserData.length);
-    setAudioLevel(rmsVal);
-    const pkDb = pk > 0.0001 ? 20 * Math.log10(pk) : -Infinity;
-    const rmsDb = rmsVal > 0.0001 ? 20 * Math.log10(rmsVal) : -Infinity;
-
-    const pkFill = document.getElementById('peak-fill');
-    const rmsFill = document.getElementById('rms-fill');
-    const pkDbEl = document.getElementById('peak-db');
-    const rmsDbEl = document.getElementById('rms-db');
-    if (pkFill) pkFill.style.width = Math.min(100, pk * 120) + '%';
-    if (rmsFill) rmsFill.style.width = Math.min(100, rmsVal * 200) + '%';
-    if (pkDbEl) pkDbEl.textContent = isFinite(pkDb) ? pkDb.toFixed(1) + ' dB' : '-∞ dB';
-    if (rmsDbEl) rmsDbEl.textContent = isFinite(rmsDb) ? rmsDb.toFixed(1) + ' dB' : '-∞ dB';
-
-    // Update voice dots from activeNotes
-    const noteCount = activeNotes.size;
-    for (let i = 0; i < 16; i++) {
-      const dot = document.getElementById(`vdot-${i}`);
-      if (dot) dot.classList.toggle('active', i < noteCount);
-    }
-  })();
-}
-
-// ============================================================
-// Patches
-// ============================================================
-function loadPatch(i) {
-  clearAllKeys();
-  if (dx7Node) {
-    dx7Node.port.postMessage({ type: 'panic' });
-    // Reset performance controls
-    dx7Node.port.postMessage({ type: 'pitchBend', value: 8192 });
-    dx7Node.port.postMessage({ type: 'modWheel', value: 0 });
-    dx7Node.port.postMessage({ type: 'aftertouch', value: 0 });
-    dx7Node.port.postMessage({ type: 'sustain', value: false });
-  }
-  // Kill effects tails
-  if (audioCtx && dryGain) {
-    dryGain.gain.setValueAtTime(0, audioCtx.currentTime);
-    if (reverbGain) reverbGain.gain.setValueAtTime(0, audioCtx.currentTime);
-    if (delayGain) delayGain.gain.setValueAtTime(0, audioCtx.currentTime);
-    if (delayFbNode) delayFbNode.gain.setValueAtTime(0, audioCtx.currentTime);
-    setTimeout(() => {
-      if (dryGain) dryGain.gain.setValueAtTime(1.0, audioCtx.currentTime);
-      if (reverbGain) reverbGain.gain.setValueAtTime(fxState.reverbMix / 100, audioCtx.currentTime);
-      if (delayGain) delayGain.gain.setValueAtTime(fxState.delayMix / 100, audioCtx.currentTime);
-      if (delayFbNode) delayFbNode.gain.setValueAtTime(Math.min(0.85, fxState.delayFeedback / 100), audioCtx.currentTime);
-    }, 50);
-  }
-  // Reset operator mutes
-  document.querySelectorAll('.op-tab').forEach(t => t.classList.remove('muted'));
-  // Reset pitch bend wheel visual
-  const pbThumb = document.getElementById('pitch-bend-thumb');
-  if (pbThumb) { pbThumb.style.bottom = 'calc(50% - 9px)'; pbThumb.style.transform = 'none'; }
-  // Reset mod wheel visual
-  const mwThumb = document.getElementById('mod-wheel-thumb');
-  if (mwThumb) mwThumb.style.bottom = '0';
-  // Reset operator selection to OP1 (ops[5] in Dexed order)
-  currentOpIndex = 5;
-  currentPatch = JSON.parse(JSON.stringify(patches[i]));
-  sendPatch();
-  updateUI();
-}
-
-function updatePatchSelect() {
-  const s = document.getElementById('patch-select');
-  if (!s) return;
-  s.innerHTML = '';
-  // Placeholder
-  const ph = document.createElement('option');
-  ph.value = '-1';
-  ph.textContent = '-- Select a sound --';
-  ph.disabled = true;
-  ph.selected = currentPatch === null;
-  s.appendChild(ph);
-  patches.forEach((p, i) => {
-    const o = document.createElement('option');
-    o.value = i;
-    o.textContent = `${String(i + 1).padStart(2, '0')} ${p.name}`;
-    s.appendChild(o);
-  });
-}
-
-// ============================================================
-// UI
-// ============================================================
-function updateUI() {
-  if (!currentPatch) return;
-  const algoEl = document.getElementById('algo-num');
-  if (algoEl) algoEl.textContent = currentPatch.algorithm + 1;
-  const algoCanvas = document.getElementById('algo-canvas');
-  if (algoCanvas) drawAlgorithm(algoCanvas, currentPatch.algorithm);
-  const fbEl = document.getElementById('feedback');
-  if (fbEl) setKnobValue(fbEl, currentPatch.feedback);
-  // Voice name
-  const nameEl = document.getElementById('voice-name');
-  if (nameEl) nameEl.value = currentPatch.name || '';
-  syncOpKnobs();
-  syncGlobalKnobs();
-  syncFxKnobs();
-  updateEnv();
-  updatePitchEnv();
-}
-
-function syncOpKnobs() {
-  if (!currentPatch) return;
-  const op = currentPatch.ops[currentOpIndex];
-  document.querySelectorAll('.op-tab').forEach(t => t.classList.toggle('active', parseInt(t.dataset.op) === currentOpIndex));
-  document.querySelectorAll('.op-knob').forEach(k => {
-    const p = k.getAttribute('data-param');
-    if (op[p] !== undefined) setKnobValue(k, op[p]);
-  });
-  syncOscModeUI();
-}
-
-function syncOscModeUI() {
-  if (!currentPatch) return;
-  const op = currentPatch.ops[currentOpIndex];
-  const btn = document.getElementById('osc-mode-btn');
-  const label = document.getElementById('freq-coarse-label');
-  if (btn) {
-    btn.textContent = op.oscMode === 0 ? 'RATIO' : 'FIXED';
-    btn.classList.toggle('active', op.oscMode === 1);
-  }
-  if (label) label.textContent = op.oscMode === 0 ? 'Ratio' : 'Freq';
-}
-
-function syncGlobalKnobs() {
-  if (!currentPatch) return;
-  document.querySelectorAll('.global-knob').forEach(k => {
-    const p = k.getAttribute('data-param');
-    if (currentPatch[p] !== undefined) setKnobValue(k, currentPatch[p]);
-  });
-  document.querySelectorAll('.global-sel').forEach(s => {
-    const p = s.getAttribute('data-param');
-    if (currentPatch[p] !== undefined) s.value = currentPatch[p];
-  });
-  const syncBtn = document.getElementById('lfo-sync-btn');
-  if (syncBtn) syncBtn.classList.toggle('active', !!currentPatch.lfoSync);
-}
-
-function syncFxKnobs() {
-  // FX now uses presets, no individual knobs to sync
-}
-
-function updateEnv() {
-  if (!currentPatch) return;
-  const op = currentPatch.ops[currentOpIndex];
-  const c = document.getElementById('env-canvas');
-  if (c) drawEnvelope(c, op.egRate1, op.egRate2, op.egRate3, op.egRate4,
-    op.egLevel1, op.egLevel2, op.egLevel3, op.egLevel4);
-}
-
-function updatePitchEnv() {
-  if (!currentPatch) return;
-  const c = document.getElementById('pitch-env-canvas');
-  if (c) drawPitchEnvelope(c, currentPatch.pitchEgR1, currentPatch.pitchEgR2,
-    currentPatch.pitchEgR3, currentPatch.pitchEgR4, currentPatch.pitchEgL1,
-    currentPatch.pitchEgL2, currentPatch.pitchEgL3, currentPatch.pitchEgL4);
-}
-
-// ============================================================
-// MIDI
-// ============================================================
-async function initMIDI() {
-  try {
-    const ma = await navigator.requestMIDIAccess();
-    const bind = () => { for (const inp of ma.inputs.values()) inp.onmidimessage = onMIDI; };
-    bind();
-    ma.onstatechange = bind;
-  } catch(e) { /* no MIDI */ }
-}
-
-async function onMIDI(msg) {
-  const [st, d1, d2] = msg.data;
-  const cmd = st & 0xF0;
-  const kbd = document.getElementById('keyboard');
-  if (cmd === 0x90 && d2 > 0) {
-    if (!currentPatch) return;
-    await ensureAudio();
-    noteOn(d1, d2);
-    if (kbd && kbd.setNote) kbd.setNote(1, d1);
-  } else if (cmd === 0x80 || (cmd === 0x90 && d2 === 0)) {
-    noteOff(d1);
-    if (kbd && kbd.setNote) kbd.setNote(0, d1);
-  } else if (cmd === 0xB0 && dx7Node) {
-    if (d1 === 64) dx7Node.port.postMessage({ type: 'sustain', value: d2 >= 64 });
-    else if (d1 === 1) {
-      dx7Node.port.postMessage({ type: 'modWheel', value: d2 });
-      // Update on-screen mod wheel
-      const mwThumb = document.getElementById('mod-wheel-thumb');
-      if (mwThumb) mwThumb.style.bottom = (d2 / 127 * 100) + '%';
-    }
-  } else if (cmd === 0xE0 && dx7Node) {
-    const val = d1 | (d2 << 7);
-    dx7Node.port.postMessage({ type: 'pitchBend', value: val });
-    // Update on-screen pitch bend
-    const pbThumb = document.getElementById('pitch-bend-thumb');
-    if (pbThumb) {
-      pbThumb.style.bottom = `calc(${(val / 16383) * 100}% - 9px)`;
-      pbThumb.style.transform = 'none';
-    }
-  } else if (cmd === 0xD0 && dx7Node) {
-    dx7Node.port.postMessage({ type: 'aftertouch', value: d1 });
-  }
-}
-
-// ============================================================
-// Chord & Key Detection - shared module (see js/chord-detect.js)
-// ============================================================
-
-// ============================================================
-// Pitch Bend & Mod Wheel (on-screen)
-// ============================================================
-function setupWheels() {
-  const pbTrack = document.getElementById('pitch-bend-track');
-  const pbThumb = document.getElementById('pitch-bend-thumb');
-  const mwTrack = document.getElementById('mod-wheel-track');
-  const mwThumb = document.getElementById('mod-wheel-thumb');
-
-  if (!pbTrack || !mwTrack) return;
-
-  let pbDragging = false, mwDragging = false;
-
-  function setPitchBend(normVal) {
-    // normVal: 0 = bottom (max down), 1 = top (max up), 0.5 = center
-    const clamped = Math.max(0, Math.min(1, normVal));
-    const pct = clamped * 100;
-    if (pbThumb) {
-      pbThumb.style.bottom = `calc(${pct}% - 9px)`;
-      pbThumb.style.transform = 'none';
-    }
-    // Convert to 14-bit MIDI value: 0=max down, 8192=center, 16383=max up
-    const midiVal = Math.round(clamped * 16383);
-    if (dx7Node) dx7Node.port.postMessage({ type: 'pitchBend', value: midiVal });
-  }
-
-  function setModWheel(normVal) {
-    // normVal: 0 = bottom (off), 1 = top (max)
-    const clamped = Math.max(0, Math.min(1, normVal));
-    if (mwThumb) mwThumb.style.bottom = (clamped * 100) + '%';
-    const midiVal = Math.round(clamped * 127);
-    if (dx7Node) dx7Node.port.postMessage({ type: 'modWheel', value: midiVal });
-  }
-
-  function trackY(track, clientY) {
-    const rect = track.getBoundingClientRect();
-    return 1 - (clientY - rect.top) / rect.height;
-  }
-
-  // Pitch bend — snaps to center on release
-  pbTrack.addEventListener('pointerdown', (e) => {
-    pbDragging = true;
-    pbTrack.setPointerCapture(e.pointerId);
-    setPitchBend(trackY(pbTrack, e.clientY));
-  });
-  pbTrack.addEventListener('pointermove', (e) => {
-    if (pbDragging) setPitchBend(trackY(pbTrack, e.clientY));
-  });
-  pbTrack.addEventListener('pointerup', () => {
-    pbDragging = false;
-    setPitchBend(0.5); // snap to center
-  });
-  pbTrack.addEventListener('pointercancel', () => {
-    pbDragging = false;
-    setPitchBend(0.5);
-  });
-
-  // Mod wheel — stays where you leave it
-  mwTrack.addEventListener('pointerdown', (e) => {
-    mwDragging = true;
-    mwTrack.setPointerCapture(e.pointerId);
-    setModWheel(trackY(mwTrack, e.clientY));
-  });
-  mwTrack.addEventListener('pointermove', (e) => {
-    if (mwDragging) setModWheel(trackY(mwTrack, e.clientY));
-  });
-  mwTrack.addEventListener('pointerup', () => { mwDragging = false; });
-  mwTrack.addEventListener('pointercancel', () => { mwDragging = false; });
-
-  // Initialize pitch bend centered
-  setPitchBend(0.5);
-}
-
-// ============================================================
-// Computer keyboard
-// ============================================================
-const KEY_MAP = {
-  'a':60,'w':61,'s':62,'e':63,'d':64,'f':65,'t':66,'g':67,
-  'y':68,'h':69,'u':70,'j':71,'k':72,'o':73,'l':74,'p':75,
-  ';':76,"'":77,'z':48,'x':50,'c':52,'v':53,'b':55,'n':57,'m':59
+const PLAY_DEFAULT = {
+  mono: false, portamentoTime: 0, pitchBendRange: 2,
+  arp: false, latch: false, mode: 0, division: 3, tempo: 112, octaves: 1, gate: 60,
 };
-const heldKeys = new Set();
+const saved = (() => {
+  try { return JSON.parse(localStorage.getItem('opendx7')) || {}; } catch { return {}; }
+})();
 
-document.addEventListener('keydown', async (e) => {
-  if (e.repeat || ['SELECT','INPUT','TEXTAREA'].includes(e.target.tagName)) return;
-  const n = KEY_MAP[e.key.toLowerCase()];
-  if (n !== undefined && !heldKeys.has(e.key.toLowerCase())) {
-    if (!currentPatch) return; // No sound selected — ignore
-    await ensureAudio();
-    heldKeys.add(e.key.toLowerCase());
-    noteOn(n);
-    const kbd = document.getElementById('keyboard');
-    if (kbd && kbd.setNote) kbd.setNote(1, n);
-  }
-});
+let bank = generateFactoryPatches();
+let slot = 0;
+let patch = null;
+let currentOp = 5;
+let muted = 0; // bitmask of ops[] indices; the patch itself is never touched
+const play = { ...PLAY_DEFAULT, ...saved.play, arp: false, latch: false };
+const fx = { ...audio.FX_DEFAULT, ...saved.fx };
+let fxPreset = saved.fxPreset ?? 'studio';
 
-document.addEventListener('keyup', (e) => {
-  const n = KEY_MAP[e.key.toLowerCase()];
-  if (n !== undefined) {
-    heldKeys.delete(e.key.toLowerCase());
-    noteOff(n);
-    const kbd = document.getElementById('keyboard');
-    if (kbd && kbd.setNote) kbd.setNote(0, n);
-  }
-});
-
-// ============================================================
-// Event wiring
-// ============================================================
-function clearAllKeys() {
-  heldKeys.clear();
-  activeNotes.clear();
-  updateChordDisplay();
-  const kbd = document.getElementById('keyboard');
-  if (kbd && kbd.setNote) {
-    for (let n = 36; n <= 96; n++) kbd.setNote(0, n);
+const toHex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+if (Array.isArray(saved.bank)) {
+  for (const [i, v] of saved.bank.entries()) {
+    if (typeof v !== 'string' || !/^[0-9a-f]{256}$/.test(v) || i > 31) continue;
+    bank[i] = unpackVoice(Uint8Array.from(v.match(/../g), (h) => parseInt(h, 16)));
+    // Names can run past the ten characters the packed format holds.
+    if (typeof saved.names?.[i] === 'string') bank[i].name = saved.names[i];
   }
 }
 
-function setup() {
-  document.getElementById('patch-select')?.addEventListener('change', async (e) => {
-    clearAllKeys();
-    await ensureAudio(); loadPatch(parseInt(e.target.value));
-  });
-  document.getElementById('patch-prev')?.addEventListener('click', async () => {
-    const sel = document.getElementById('patch-select');
-    if (!sel) return;
-    const cur = parseInt(sel.value);
-    const next = cur <= 0 ? patches.length - 1 : cur - 1;
-    sel.value = next;
-    clearAllKeys(); await ensureAudio(); loadPatch(next);
-  });
-  document.getElementById('patch-next')?.addEventListener('click', async () => {
-    const sel = document.getElementById('patch-select');
-    if (!sel) return;
-    const cur = parseInt(sel.value);
-    const next = cur >= patches.length - 1 ? 0 : cur + 1;
-    sel.value = next;
-    clearAllKeys(); await ensureAudio(); loadPatch(next);
-  });
-  document.getElementById('load-syx-btn')?.addEventListener('click', () =>
-    document.getElementById('syx-file')?.click());
-  document.getElementById('syx-file')?.addEventListener('change', async (e) => {
-    const f = e.target.files[0]; if (!f) return;
-    const loaded = parseSyxBank(new Uint8Array(await f.arrayBuffer()));
-    if (loaded.length) {
-      patches = loaded;
-      updatePatchSelect();
-      await ensureAudio();
-      const sel = document.getElementById('patch-select');
-      if (sel) sel.value = 0;
-      loadPatch(0);
-    }
-  });
-  // Demo MIDI player
-  const midiPlayer = new MidiPlayer(
-    (note, vel) => { noteOn(note, vel); const kbd = document.getElementById('keyboard'); if (kbd?.setNote) kbd.setNote(1, note); },
-    (note) => { noteOff(note); const kbd = document.getElementById('keyboard'); if (kbd?.setNote) kbd.setNote(0, note); },
-    (cc, value) => { if (cc === 64 && dx7Node) dx7Node.port.postMessage({ type: 'sustain', value: value >= 64 }); }
-  );
-  document.getElementById('demo-select')?.addEventListener('change', async function() {
-    midiPlayer.stop();
-    if (!this.value) return;
-    // Each demo names the patch it wants, best match first
-    const names = (this.selectedOptions[0]?.dataset.patch || 'E.PIANO 1,Crystal Keys').split(',');
-    const idx = findPatchIndex(names);
-    const sel = document.getElementById('patch-select');
-    if (sel) { sel.value = idx; }
-    loadPatch(idx);
-    await ensureAudio();
-    await midiPlayer.loadUrl(this.value);
-    midiPlayer.play();
-    this.value = '';
-  });
+let saveTimer = 0;
+function save() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    try {
+      localStorage.setItem('opendx7', JSON.stringify({
+        bank: bank.map((p) => toHex(packVoice(p))), names: bank.map((p) => p.name), slot, play, fx, fxPreset,
+      }));
+    } catch { /* private window or storage full: the synth still works */ }
+  }, 300);
+}
 
-  document.getElementById('panic-btn')?.addEventListener('click', () => {
-    midiPlayer.stop();
-    if (dx7Node) dx7Node.port.postMessage({ type: 'panic' });
-    clearAllKeys();
+const isEdited = () => !bank[slot] || toHex(packVoice(patch)) !== toHex(packVoice(bank[slot]));
 
-    // Kill effects tails by momentarily muting everything
-    if (dryGain) dryGain.gain.setValueAtTime(0, audioCtx.currentTime);
-    if (reverbGain) reverbGain.gain.setValueAtTime(0, audioCtx.currentTime);
-    if (delayGain) delayGain.gain.setValueAtTime(0, audioCtx.currentTime);
-    if (delayFbNode) delayFbNode.gain.setValueAtTime(0, audioCtx.currentTime);
+// ── Undo ──
+const history = [];
+let lastBegin = { tag: null, time: 0 };
+// Call before changing the patch. Repeats with the same tag in quick
+// succession (a held arrow key, a spun wheel) count as one step.
+function begin(tag = null) {
+  const now = performance.now();
+  const same = tag !== null && tag === lastBegin.tag && now - lastBegin.time < 700;
+  lastBegin = { tag, time: now };
+  if (same) return;
+  const state = JSON.stringify(patch);
+  if (history[history.length - 1]?.state === state) return;
+  history.push({ state, slot });
+  if (history.length > 200) history.shift();
+  $('undo-btn').disabled = false;
+}
+function undo() {
+  const now = JSON.stringify(patch);
+  let step = history.pop();
+  while (step && step.state === now && step.slot === slot) step = history.pop();
+  $('undo-btn').disabled = !history.length;
+  if (!step) return;
+  slot = step.slot;
+  patch = JSON.parse(step.state);
+  lastBegin.tag = null;
+  sendPatch(true);
+  syncAll();
+  flash('Undo', patch.name);
+}
 
-    // Restore after a brief silence to flush all buffers
-    setTimeout(() => {
-      if (dryGain) dryGain.gain.setValueAtTime(1.0, audioCtx.currentTime);
-      if (reverbGain) reverbGain.gain.setValueAtTime(fxState.reverbMix / 100, audioCtx.currentTime);
-      if (delayGain) delayGain.gain.setValueAtTime(fxState.delayMix / 100, audioCtx.currentTime);
-      if (delayFbNode) delayFbNode.gain.setValueAtTime(Math.min(0.85, fxState.delayFeedback / 100), audioCtx.currentTime);
-    }, 200);
-  });
+// ============================================================
+// Display
+// ============================================================
+const lcd = createLcd($('lcd'));
+let flashTimer = 0;
+function idleDisplay() {
+  const mark = isEdited() ? '*' : ' ';
+  lcd.show(`INT${String(slot + 1).padStart(2, '0')}${mark}${patch.name}`,
+    `ALG ${String(patch.algorithm + 1).padStart(2, '0')}  ${player.playing ? 'PLAYING' : play.arp ? 'ARPEGGIO' : play.mono ? 'MONO' : 'POLY'}`);
+}
+function flash(a, b = '', ms = 1700, bar = null) {
+  lcd.show(a, b, bar);
+  clearTimeout(flashTimer);
+  flashTimer = setTimeout(idleDisplay, ms);
+}
+const showParam = (name, value, amount) =>
+  flash(name.slice(0, 19 - value.length).padEnd(20 - value.length) + value, '', 1400, amount);
 
-  document.getElementById('algo-dec')?.addEventListener('click', () => {
-    currentPatch.algorithm = (currentPatch.algorithm - 1 + 32) % 32; sendPatch(); updateUI();
-  });
-  document.getElementById('algo-inc')?.addEventListener('click', () => {
-    currentPatch.algorithm = (currentPatch.algorithm + 1) % 32; sendPatch(); updateUI();
-  });
-  document.getElementById('feedback')?.addEventListener('input', function () {
-    currentPatch.feedback = parseInt(this.dataset.value); sendPatch();
-  });
+// ============================================================
+// Notes
+// ============================================================
+const arpNotes = new Set();
+const demoNotes = new Set();
+let kbd;
+const light = (n) => kbd.setNote(activeNotes.has(n) || arpNotes.has(n) || demoNotes.has(n), n);
 
-  // Operator mute state
-  const opMuted = [false, false, false, false, false, false];
+function noteOn(note, velocity = 100) {
+  if (note < 0 || note > 127) return;
+  start();
+  audio.send({ type: 'noteOn', note, velocity });
+  activeNotes.add(note);
+  recordNoteOn(note);
+  updateChordDisplay();
+  light(note);
+}
+function noteOff(note) {
+  if (!activeNotes.delete(note)) return;
+  audio.send({ type: 'noteOff', note });
+  updateChordDisplay();
+  light(note);
+}
+function start() {
+  audio.startAudio().catch((err) => {
+    console.error(err);
+    flash('AUDIO FAILED TO START', 'Reload to try again', 8000);
+  });
+}
+function releaseAll() {
+  for (const n of [...activeNotes]) noteOff(n);
+  heldKeys.clear();
+}
 
-  document.querySelectorAll('.op-tab').forEach(t => {
-    t.addEventListener('click', (e) => {
-      const idx = parseInt(t.dataset.op);
-      if (e.shiftKey) {
-        // Shift+click = toggle mute
-        opMuted[idx] = !opMuted[idx];
-        t.classList.toggle('muted', opMuted[idx]);
-        if (currentPatch) {
-          // Store original level and set to 0 when muted
-          if (opMuted[idx]) {
-            currentPatch.ops[idx]._savedLevel = currentPatch.ops[idx].outputLevel;
-            currentPatch.ops[idx].outputLevel = 0;
-          } else {
-            currentPatch.ops[idx].outputLevel = currentPatch.ops[idx]._savedLevel || 0;
-          }
-          sendPatch();
-          if (idx === currentOpIndex) syncOpKnobs();
-        }
-      } else {
-        currentOpIndex = idx;
-        syncOpKnobs();
-        updateEnv();
-      }
-    });
+function sendPatch(live = false) {
+  audio.send({
+    type: 'patch', live,
+    patch: { ...patch, mono: play.mono, portamentoTime: play.portamentoTime, pitchBendRange: play.pitchBendRange },
   });
+}
+const ARP_MODES = ['up', 'down', 'updown', 'random', 'played'];
+const DIVISIONS = [['1/4', 1], ['1/8', 2], ['1/8T', 3], ['1/16', 4], ['1/16T', 6], ['1/32', 8]];
+function sendArp() {
+  audio.send({ type: 'arp', value: {
+    on: play.arp, latch: play.latch, mode: ARP_MODES[play.mode], octaves: play.octaves,
+    gate: play.gate / 100, rate: (play.tempo / 60) * DIVISIONS[play.division][1],
+  } });
+}
 
-  // Oscillator mode toggle (Ratio/Fixed)
-  document.getElementById('osc-mode-btn')?.addEventListener('click', () => {
-    if (!currentPatch) return;
-    const op = currentPatch.ops[currentOpIndex];
-    op.oscMode = op.oscMode === 0 ? 1 : 0;
-    syncOscModeUI();
-    sendPatch();
-  });
+// ============================================================
+// Loading and storing
+// ============================================================
+function usePatch(next, index = slot) {
+  if (patch) begin();
+  slot = index;
+  patch = structuredClone(next);
+  setMuted(0);
+  // Let go of everything the old sound was doing; its echoes ring out.
+  audio.send({ type: 'fadeAll' });
+  sendPatch();
+  if (location.hash) setHash('');
+  save();
+  syncAll();
+  clearTimeout(flashTimer);
+  idleDisplay();
+}
+const setHash = (hash) => window.history.replaceState(null, '', location.pathname + location.search + hash);
+const loadSlot = (i) => { const n = bank.length; usePatch(bank[(i + n) % n], (i + n) % n); };
 
-  // Voice name editor
-  document.getElementById('voice-name')?.addEventListener('input', function() {
-    if (currentPatch) currentPatch.name = this.value.substring(0, 10);
-  });
+function edit(fn, tag) {
+  begin(tag);
+  fn(patch);
+  sendPatch(true);
+  syncAll();
+  clearTimeout(flashTimer);
+  idleDisplay();
+}
 
-  // Poly/Mono toggle
-  document.getElementById('poly-mode-btn')?.addEventListener('click', function() {
-    this.textContent = this.textContent === 'POLY' ? 'MONO' : 'POLY';
-    this.classList.toggle('active', this.textContent === 'MONO');
-    // TODO: wire to processor when mono mode is implemented
-  });
+function setMuted(mask) {
+  muted = mask;
+  audio.send({ type: 'opMask', value: 63 & ~mask });
+  syncOp();
+}
 
-  // Save patch as .syx file
-  document.getElementById('save-patch-btn')?.addEventListener('click', () => {
-    if (!currentPatch) return;
-    const syx = exportPatchAsSyx(currentPatch);
-    const blob = new Blob([syx], { type: 'application/octet-stream' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = (currentPatch.name.trim() || 'patch') + '.syx';
-    a.click();
-    URL.revokeObjectURL(url);
-  });
-  document.querySelectorAll('.op-knob').forEach(k => {
-    k.addEventListener('input', function () {
-      currentPatch.ops[currentOpIndex][this.getAttribute('data-param')] = parseInt(this.dataset.value);
-      if (this.getAttribute('data-param').startsWith('eg')) updateEnv();
-      sendPatch();
-    });
-  });
-  document.querySelectorAll('.global-knob').forEach(k => {
-    k.addEventListener('input', function () {
-      const p = this.getAttribute('data-param');
-      currentPatch[p] = parseInt(this.dataset.value);
-      if (p.startsWith('pitchEg')) updatePitchEnv();
-      sendPatch();
-    });
-  });
-  document.querySelectorAll('.global-sel').forEach(s => {
-    s.addEventListener('change', function () {
-      currentPatch[this.getAttribute('data-param')] = parseInt(this.value); sendPatch();
-    });
-  });
+function download(data, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(data instanceof Blob ? data : new Blob([data], { type: 'application/octet-stream' }));
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
 
-  // LFO Sync toggle
-  document.getElementById('lfo-sync-btn')?.addEventListener('click', function() {
-    if (!currentPatch) return;
-    currentPatch.lfoSync = !currentPatch.lfoSync;
-    this.classList.toggle('active', currentPatch.lfoSync);
-    sendPatch();
-  });
-
-  // FX presets
-  const FX_PRESETS = {
-    'dry':          { reverbMix:0,  reverbDecay:10, delayMix:0,  delayTime:200, delayFeedback:0,  desc:'No effects. Pure DX7 output.' },
-    'small-room':   { reverbMix:20, reverbDecay:12, delayMix:0,  delayTime:200, delayFeedback:0,  desc:'Tight, intimate room. Great for electric pianos.' },
-    'studio':       { reverbMix:25, reverbDecay:22, delayMix:15, delayTime:340, delayFeedback:25, desc:'Balanced reverb + subtle delay. Good for everything.' },
-    'concert-hall': { reverbMix:40, reverbDecay:45, delayMix:8,  delayTime:500, delayFeedback:20, desc:'Large hall with long tail. Beautiful for pads and strings.' },
-    'cathedral':    { reverbMix:55, reverbDecay:70, delayMix:5,  delayTime:600, delayFeedback:15, desc:'Massive space with very long decay. Ethereal.' },
-    'plate':        { reverbMix:35, reverbDecay:18, delayMix:0,  delayTime:200, delayFeedback:0,  desc:'Classic plate reverb. Bright and smooth.' },
-    'slapback':     { reverbMix:10, reverbDecay:8,  delayMix:40, delayTime:80,  delayFeedback:10, desc:'Quick single echo. Rockabilly, vintage keys.' },
-    'tape-delay':   { reverbMix:15, reverbDecay:15, delayMix:35, delayTime:375, delayFeedback:45, desc:'Warm repeating echoes like a tape machine.' },
-    'ping-pong':    { reverbMix:10, reverbDecay:12, delayMix:30, delayTime:250, delayFeedback:55, desc:'Rhythmic bouncing echoes. Great for leads.' },
-    'ambient':      { reverbMix:50, reverbDecay:55, delayMix:25, delayTime:500, delayFeedback:40, desc:'Lush wash of reverb and delay. Cinematic.' },
-    '80s-shimmer':  { reverbMix:45, reverbDecay:40, delayMix:20, delayTime:440, delayFeedback:35, desc:'The iconic 80s sound. Big reverb, rhythmic delay.' },
-    'spring':       { reverbMix:30, reverbDecay:10, delayMix:0,  delayTime:200, delayFeedback:0,  desc:'Short, bright spring reverb. Vintage vibe.' },
-  };
-
-  document.getElementById('fx-preset')?.addEventListener('change', function() {
-    const preset = FX_PRESETS[this.value];
-    if (!preset) return;
-    for (const [k, v] of Object.entries(preset)) {
-      if (k !== 'desc') updateFx(k, v);
-    }
-    const descEl = document.getElementById('fx-desc');
-    if (descEl) descEl.textContent = preset.desc;
-  });
-
-  const kbd = document.getElementById('keyboard');
-  if (kbd) {
-    kbd.addEventListener('change', async (e) => {
-      await ensureAudio();
-      if (e.note) {
-        const [state, note] = e.note;
-        if (state) noteOn(note); else noteOff(note);
-      }
-    });
+async function openFile(file) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const isMidi = String.fromCharCode(...bytes.slice(0, 4)) === 'MThd';
+  if (isMidi) {
+    try {
+      player.stop();
+      player.load(bytes);
+      startPlayer();
+      flash('PLAYING FILE', file.name);
+    } catch (err) { console.error(err); flash('CANNOT READ', file.name, 3000); }
+    return;
   }
+  const loaded = parseSyxBank(bytes);
+  if (loaded.length === 32) {
+    bank = loaded;
+    loadSlot(0);
+    flash('BANK LOADED', file.name, 2500);
+  } else if (loaded.length === 1) {
+    usePatch(loaded[0]);
+    flash('VOICE LOADED', loaded[0].name + ' (not stored)', 2500);
+  } else {
+    flash('NOT A DX7 FILE', file.name, 3000);
+  }
+}
+
+// ============================================================
+// Parameters
+// ============================================================
+const syncs = { op: [], patch: [], play: [], fx: [] };
+const CURVES = ['-Lin', '-Exp', '+Exp', '+Lin'];
+const NOTE = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+const signed = (z) => (v) => (v > z ? '+' : '') + (v - z);
+
+function params(host, scope, list) {
+  for (const [key, label, extra = {}] of list) {
+    const target = { op: () => patch.ops[currentOp], patch: () => patch, play: () => play, fx: () => fx }[scope];
+    const isPatch = scope === 'op' || scope === 'patch';
+    syncs[scope].push(createParam($(host), {
+      label, ...extra,
+      get: () => Number(target()[key]),
+      set: (v) => {
+        target()[key] = v;
+        if (isPatch) { sendPatch(true); syncEdited(); }
+        else if (scope === 'fx') { audio.setFx({ [key]: v }); if (key !== 'volume') { fxPreset = 'custom'; $('fx-preset').value = 'custom'; } save(); }
+        else { if (['mode', 'division', 'tempo', 'octaves', 'gate'].includes(key)) sendArp(); else sendPatch(true); save(); }
+        extra.after?.();
+      },
+      begin: isPatch ? (tag) => begin(tag === undefined ? null : `${scope}${currentOp}${tag}`) : undefined,
+      show: (name, ...rest) => showParam(scope === 'op' ? `OP${6 - currentOp} ${name}` : name, ...rest),
+    }));
+  }
+}
+
+function buildParams() {
+  const env = { after: () => drawEnv() }, penv = { after: () => drawPitchEnv() };
+  const rate = (i, aria, o = {}) => ({ aria, def: 99, tone: 'mod', ...env, ...o });
+  const level = (i, aria, o = {}) => ({ aria, def: i < 4 ? 99 : 0, ...env, ...o });
+  params('p-voice', 'patch', [
+    ['feedback', 'Feedback', { max: 7, tone: 'mod' }],
+    ['transpose', 'Transpose', { max: 48, def: 24, center: 24, tone: 'plain', format: signed(24) }],
+  ]);
+  params('p-voice', 'fx', [['volume', 'Volume', { max: 100, def: 80 }]]);
+  params('p-env', 'op', [
+    ['egRate1', 'Rate 1', rate(1, 'Rate 1')], ['egRate2', 'Rate 2', rate(2, 'Rate 2')],
+    ['egRate3', 'Rate 3', rate(3, 'Rate 3')], ['egRate4', 'Rate 4', rate(4, 'Rate 4')],
+    ['egLevel1', 'Level 1', level(1, 'Level 1')], ['egLevel2', 'Level 2', level(2, 'Level 2')],
+    ['egLevel3', 'Level 3', level(3, 'Level 3')], ['egLevel4', 'Level 4', level(4, 'Level 4')],
+  ]);
+  const tuned = { after: () => syncOp() };
+  params('p-op', 'op', [
+    ['outputLevel', 'Output', { aria: 'Output level' }],
+    ['freqCoarse', 'Coarse', { max: 31, def: 1, tone: 'plain', ...tuned }],
+    ['freqFine', 'Fine', { tone: 'plain', ...tuned }],
+    ['detune', 'Detune', { max: 14, def: 7, center: 7, tone: 'plain', format: signed(7) }],
+    ['velSensitivity', 'Velocity', { max: 7, aria: 'Velocity sens' }],
+    ['ampModSens', 'Tremolo', { max: 3, tone: 'mod', aria: 'Amp mod sens', title: 'How far the LFO and its amp depth move this operator' }],
+    ['kbdRateScaling', 'Key rate', { max: 7, tone: 'plain', title: 'Shorter envelopes higher up the keyboard' }],
+  ]);
+  const curve = { max: 3, tone: 'plain', format: (v) => CURVES[v] };
+  params('p-op', 'op', [
+    ['kbdLevelScaleBP', 'Break', { def: 39, tone: 'plain', aria: 'Break point', title: 'Level scaling changes either side of this key', format: (v) => NOTE[(v + 21) % 12] + Math.floor((v + 21) / 12 - 1) }],
+    ['kbdLevelScaleLD', 'L depth', { tone: 'plain', aria: 'Left depth' }],
+    ['kbdLevelScaleRD', 'R depth', { tone: 'plain', aria: 'Right depth' }],
+  ]);
+  params('p-op', 'op', [
+    ['kbdLevelScaleLC', 'L curve', { ...curve, aria: 'Left curve' }],
+    ['kbdLevelScaleRC', 'R curve', { ...curve, aria: 'Right curve' }],
+  ]);
+  params('p-lfo', 'patch', [
+    ['lfoWave', 'Wave', { max: 5, tone: 'mod', format: (v) => ['Triangle', 'Saw down', 'Saw up', 'Square', 'Sine', 'S&H'][v] }],
+    ['lfoSpeed', 'Speed', { def: 35, tone: 'mod', aria: 'LFO speed' }],
+    ['lfoDelay', 'Delay', { tone: 'mod', aria: 'LFO delay' }],
+    ['lfoPitchModDepth', 'Pitch depth', { tone: 'mod' }],
+    ['lfoAmpModDepth', 'Amp depth', { tone: 'mod' }],
+    ['pitchModSens', 'Pitch sens', { max: 7, tone: 'mod', title: 'Also sets how much vibrato the mod wheel brings in' }],
+  ]);
+  const pr = { def: 99, tone: 'mod', ...penv };
+  const pl = { def: 50, center: 50, tone: 'plain', ...penv, format: signed(50) };
+  params('p-pitch', 'patch', [
+    ...[1, 2, 3, 4].map((i) => [`pitchEgR${i}`, `R${i}`, { ...pr, aria: `Pitch rate ${i}` }]),
+    ...[1, 2, 3, 4].map((i) => [`pitchEgL${i}`, `L${i}`, { ...pl, aria: `Pitch level ${i}` }]),
+  ]);
+  params('p-play', 'play', [
+    ['portamentoTime', 'Glide', { tone: 'plain' }],
+    ['pitchBendRange', 'Bend range', { max: 12, def: 2, tone: 'plain' }],
+    ['mode', 'Pattern', { max: 4, format: (v) => ['Up', 'Down', 'Up-down', 'Random', 'As played'][v], aria: 'Arp pattern' }],
+    ['division', 'Step', { max: 5, def: 3, format: (v) => DIVISIONS[v][0], aria: 'Arp step' }],
+    ['tempo', 'Tempo', { min: 40, max: 240, def: 112 }],
+    ['octaves', 'Octaves', { min: 1, max: 4, def: 1, aria: 'Arp octaves' }],
+  ]);
+  const ms = (v) => v + ' ms';
+  params('p-fx', 'fx', [
+    ['chorus', 'Chorus', { max: 100, def: 0 }],
+    ['delayMix', 'Echo', { max: 100, def: 0 }],
+    ['delayTime', 'Time', { min: 20, max: 1000, def: 340, format: ms, aria: 'Echo time' }],
+    ['delayFeedback', 'Repeats', { max: 85, def: 30, aria: 'Echo repeats' }],
+    ['reverbMix', 'Reverb', { max: 100, def: 0 }],
+    ['reverbSize', 'Size', { min: 3, max: 90, def: 22, aria: 'Reverb size', format: (v) => (v / 10).toFixed(1) + ' s' }],
+  ]);
+}
+
+let drawEnv = () => {}, drawPitchEnv = () => {};
+function buildEnvelopes() {
+  const make = (canvas, target, rate, level, color, bipolar) => createEnvelope($(canvas), {
+    color, bipolar, begin,
+    read: () => ({
+      rates: [1, 2, 3, 4].map((i) => target()[rate + i]),
+      levels: [1, 2, 3, 4].map((i) => target()[level + i]),
+    }),
+    write: (i, r, l) => {
+      target()[rate + i] = r; target()[level + i] = l;
+      sendPatch(true);
+      syncEdited();
+      (bipolar ? syncs.patch : syncs.op).forEach((s) => s());
+      flash(`${bipolar ? 'PITCH' : 'OP' + (6 - currentOp)} POINT ${i}`, `RATE ${r}  LEVEL ${l}`);
+    },
+  });
+  drawEnv = make('env', () => patch.ops[currentOp], 'egRate', 'egLevel', '#35c9b5', false);
+  drawPitchEnv = make('pitch-env', () => patch, 'pitchEgR', 'pitchEgL', '#ec7f98', true);
+}
+
+// ============================================================
+// Keeping the panel in step with the state
+// ============================================================
+function syncEdited() { $('store-btn').disabled = !isEdited(); }
+function syncOp() {
+  const { carriers, edges } = topology(patch.algorithm);
+  const n = 6 - currentOp, op = patch.ops[currentOp];
+  for (const b of $('op-tabs').children) {
+    const k = +b.textContent;
+    press(b, k === n);
+    b.classList.toggle('carrier', carriers.includes(k));
+    b.classList.toggle('muted', !!((muted >> (6 - k)) & 1));
+  }
+  const drives = edges.filter((e) => e[0] === n).map((e) => e[1]);
+  $('op-role').textContent = `${carriers.includes(n) ? 'Carrier' : 'Modulates ' + drives.join(', ')}, ${pitchText(op)}`;
+  $('osc-mode-btn').textContent = op.oscMode ? 'Fixed' : 'Ratio';
+  press($('osc-mode-btn'), op.oscMode);
+  press($('mute-btn'), (muted >> currentOp) & 1);
+  syncs.op.forEach((s) => s());
+  drawEnv();
+}
+function syncAll() {
+  $('algo-num').textContent = patch.algorithm + 1;
+  if (document.activeElement !== $('voice-name')) $('voice-name').value = patch.name;
+  press($('lfo-sync-btn'), patch.lfoSync);
+  syncVoices();
+  syncOp();
+  syncs.patch.forEach((s) => s());
+  drawPitchEnv();
+  syncEdited();
+}
+function syncVoices() {
+  const host = $('voices');
+  if (host.children.length !== bank.length) {
+    host.replaceChildren(...bank.map((_, i) => {
+      const b = document.createElement('button');
+      b.append(document.createElement('small'), document.createElement('span'));
+      b.addEventListener('click', () => { start(); loadSlot(i); });
+      return b;
+    }));
+  }
+  [...host.children].forEach((b, i) => {
+    b.firstChild.textContent = i + 1;
+    b.lastChild.textContent = bank[i].name || '(no name)';
+    b.title = bank[i].name;
+    if (i === slot && b.getAttribute('aria-pressed') !== 'true' && host.scrollWidth > host.clientWidth) {
+      host.scrollTo({ left: b.offsetLeft - host.offsetLeft - host.clientWidth / 2 + 48, behavior: 'smooth' });
+    }
+    press(b, i === slot);
+  });
+}
+function syncPlay() {
+  press($('mono-btn'), play.mono);
+  press($('arp-btn'), play.arp);
+  press($('latch-btn'), play.latch);
+  syncs.play.forEach((s) => s());
+}
+
+// ============================================================
+// Stage: the live diagram
+// ============================================================
+let levels = [0, 0, 0, 0, 0, 0];
+function runStage() {
+  const canvas = $('stage'), still = matchMedia('(prefers-reduced-motion: reduce)');
+  const scope = new Float32Array(2048);
+  let boxes = [], idleFrames = 0, lastKey = '';
+
+  const frame = (time) => {
+    requestAnimationFrame(frame);
+    if (document.hidden) return;
+    let live = false;
+    if (audio.analyser) {
+      audio.analyser.getFloatTimeDomainData(scope);
+      live = scope.some((v) => Math.abs(v) > 0.0004);
+    }
+    // Once the sound and the glow have died away, draw only when something changes.
+    const o = patch.ops.map((q) => [q.outputLevel, q.freqCoarse, q.freqFine, q.oscMode]).join();
+    const key = [o, patch.algorithm, patch.feedback, currentOp, muted, canvas.clientWidth, canvas.clientHeight].join('|');
+    idleFrames = live || levels.some((l) => l > 0.001) || key !== lastKey ? 0 : idleFrames + 1;
+    lastKey = key;
+    if (idleFrames > 40) return;
+    boxes = drawStage(canvas, { patch, op: currentOp, muted, levels, scope: live ? scope : null, time, still: still.matches });
+  };
+  requestAnimationFrame(frame);
+
+  let drag = null;
+  const find = (e) => {
+    const r = canvas.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+    return boxes.find((b) => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h);
+  };
+  canvas.addEventListener('pointerdown', (e) => {
+    const b = find(e);
+    if (!b) return;
+    currentOp = b.index;
+    syncOp();
+    drag = { x: e.clientX, w: b.w, from: patch.ops[b.index].outputLevel, moved: false };
+    canvas.setPointerCapture(e.pointerId);
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    const dx = e.clientX - drag.x;
+    if (!drag.moved && Math.abs(dx) < 4) return;
+    if (!drag.moved) { drag.moved = true; begin(); }
+    const v = Math.max(0, Math.min(99, Math.round(drag.from + (dx / drag.w) * 99)));
+    if (v === patch.ops[currentOp].outputLevel) return;
+    patch.ops[currentOp].outputLevel = v;
+    sendPatch(true);
+    syncs.op.forEach((s) => s());
+    syncEdited();
+    showParam(`OP${6 - currentOp} Output level`, String(v), v / 99);
+  });
+  const end = () => { drag = null; };
+  canvas.addEventListener('pointerup', end);
+  canvas.addEventListener('pointercancel', end);
+  canvas.addEventListener('dblclick', (e) => { const b = find(e); if (b) setMuted(muted ^ (1 << b.index)); });
+}
+
+function buildChart() {
+  const dlg = $('algo-chart');
+  $('chart').append(...Array.from({ length: 32 }, (_, i) => {
+    const b = document.createElement('button');
+    b.append(String(i + 1), document.createElement('canvas'));
+    b.addEventListener('click', () => { edit((p) => { p.algorithm = i; }); dlg.close(); });
+    return b;
+  }));
+  on('algo-chart-btn', 'click', () => {
+    dlg.showModal();
+    [...$('chart').children].forEach((b, i) => { drawThumb(b.lastChild, i); press(b, i === patch.algorithm); });
+  });
+  on('chart-close', 'click', () => dlg.close());
+  dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });
+}
+
+// ============================================================
+// Demo and file playback
+// ============================================================
+const player = new MidiPlayer(
+  (note, velocity) => {
+    audio.send({ type: 'noteOn', note, velocity, direct: true });
+    demoNotes.add(note); activeNotes.add(note);
+    recordNoteOn(note); updateChordDisplay(); light(note);
+  },
+  (note) => {
+    audio.send({ type: 'noteOff', note, direct: true });
+    demoNotes.delete(note); activeNotes.delete(note);
+    updateChordDisplay(); light(note);
+  },
+  (cc, value) => audio.send({ type: 'sustain', value: value >= 64 }),
+  () => { $('demo-select').value = ''; $('demo-select').options[0].textContent = 'Play a demo…'; idleDisplay(); },
+);
+function startPlayer() {
+  start();
+  $('demo-select').options[0].textContent = 'Stop playing';
+  // Mono would collapse the piece to a single line.
+  if (play.mono) { play.mono = false; sendPatch(); syncPlay(); }
+  player.play();
+}
+let demoRequest = 0;
+async function playDemo(name) {
+  const request = ++demoRequest;
+  player.stop();
+  if (!name) return;
+  start();
+  const [file, title, voice] = DEMOS.find((d) => d[0] === name);
+  const i = bank.findIndex((p) => p.name === voice);
+  if (i >= 0) loadSlot(i);
+  try {
+    await player.loadUrl(`midi/${file}.mid`);
+  } catch (err) { console.error(err); flash('CANNOT LOAD DEMO', '', 3000); $('demo-select').value = ''; return; }
+  if (request !== demoRequest) return; // another one was picked meanwhile
+  startPlayer();
+  $('demo-select').value = name;
+  flash('PLAYING', title.split(' · ')[0], 3000);
+}
+
+// ============================================================
+// Computer keyboard. Physical positions, so it works on any layout.
+// ============================================================
+const KEYS = {
+  KeyA: 60, KeyW: 61, KeyS: 62, KeyE: 63, KeyD: 64, KeyF: 65, KeyT: 66, KeyG: 67, KeyY: 68, KeyH: 69, KeyU: 70, KeyJ: 71,
+  KeyK: 72, KeyO: 73, KeyL: 74, KeyP: 75, Semicolon: 76, Quote: 77,
+  KeyZ: 48, KeyX: 50, KeyC: 52, KeyV: 53, KeyB: 55, KeyN: 57, KeyM: 59,
+};
+const heldKeys = new Map(); // code → note, so an octave change cannot strand a note
+let octave = 0;
+function setOctave(by) {
+  octave = Math.max(-2, Math.min(2, octave + by));
+  kbd.shift(by);
+  labelKeys();
+  flash('OCTAVE', signed(0)(octave));
+}
+function labelKeys() {
+  if (!matchMedia('(hover: hover)').matches) return;
+  const labels = {};
+  for (const [code, n] of Object.entries(KEYS)) labels[n + octave * 12] = { Semicolon: ';', Quote: "'" }[code] || code[3];
+  kbd.setLabels(labels);
+}
+
+function bindKeyboard() {
+  document.addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.code === 'KeyZ' && e.target.tagName !== 'INPUT') { e.preventDefault(); undo(); return; }
+    if (e.repeat || e.metaKey || e.ctrlKey || e.altKey || ['SELECT', 'INPUT'].includes(e.target.tagName) || $('algo-chart').open) return;
+    if (e.code === 'Minus' || e.code === 'Equal') { setOctave(e.code === 'Equal' ? 1 : -1); return; }
+    if (e.code === 'ArrowLeft' || e.code === 'ArrowRight') { loadSlot(slot + (e.code === 'ArrowRight' ? 1 : -1)); return; }
+    const base = KEYS[e.code];
+    if (base === undefined || heldKeys.has(e.code)) return;
+    heldKeys.set(e.code, base + octave * 12);
+    noteOn(base + octave * 12);
+  });
+  document.addEventListener('keyup', (e) => {
+    const n = heldKeys.get(e.code);
+    heldKeys.delete(e.code);
+    if (n !== undefined && ![...heldKeys.values()].includes(n)) noteOff(n);
+  });
+  // The key-up goes to whichever window has focus, so let go when we lose it.
+  window.addEventListener('blur', () => {
+    for (const n of heldKeys.values()) noteOff(n);
+    heldKeys.clear();
+  });
+}
+
+// ============================================================
+// Wheels
+// ============================================================
+function setBend(v, tell = true) { // -1..1
+  $('bend').style.setProperty('--v', (v + 1) / 2);
+  $('bend').setAttribute('aria-valuenow', Math.round(v * 100));
+  if (tell) audio.send({ type: 'pitchBend', value: Math.round(8192 + v * (v > 0 ? 8191 : 8192)) });
+}
+function setMod(v, tell = true) { // 0..127
+  $('mod').style.setProperty('--v', v / 127);
+  $('mod').setAttribute('aria-valuenow', v);
+  if (tell) audio.send({ type: 'modWheel', value: v });
+}
+function bindWheel(id, move, release) {
+  const el = $(id);
+  let down = false;
+  const at = (e) => {
+    const r = el.getBoundingClientRect();
+    return Math.max(0, Math.min(1, 1 - (e.clientY - r.top - 11) / (r.height - 38)));
+  };
+  el.addEventListener('pointerdown', (e) => { down = true; el.setPointerCapture(e.pointerId); move(at(e)); });
+  el.addEventListener('pointermove', (e) => { if (down) move(at(e)); });
+  for (const t of ['pointerup', 'pointercancel']) el.addEventListener(t, () => { down = false; release?.(); });
+}
+
+// ============================================================
+// MIDI in
+// ============================================================
+async function connectMidi() {
+  if (!navigator.requestMIDIAccess) { flash('NO MIDI SUPPORT', 'Try Chrome or Firefox', 4000); return; }
+  try {
+    const access = await navigator.requestMIDIAccess();
+    const bind = () => {
+      const inputs = [...access.inputs.values()];
+      for (const i of inputs) i.onmidimessage = onMidi;
+      press($('midi-btn'), inputs.length);
+      $('midi-btn').title = inputs.length ? 'Connected: ' + inputs.map((i) => i.name).join(', ') : 'No MIDI devices found yet';
+      return inputs;
+    };
+    access.onstatechange = bind;
+    const inputs = bind();
+    flash(inputs.length ? 'MIDI CONNECTED' : 'NO MIDI DEVICE YET', inputs[0]?.name || 'Plug one in', 2500);
+  } catch { flash('MIDI BLOCKED', 'Allow it in browser', 4000); }
+}
+function onMidi({ data: [status, a, b] }) {
+  switch (status & 0xF0) {
+    case 0x90: if (b > 0) noteOn(a, b); else noteOff(a); break;
+    case 0x80: noteOff(a); break;
+    case 0xB0:
+      if (a === 1) setMod(b);
+      else if (a === 64) audio.send({ type: 'sustain', value: b >= 64 });
+      else if (a === 120 || a === 123) panic();
+      break;
+    case 0xC0: if (a < bank.length) loadSlot(a); break;
+    case 0xD0: audio.send({ type: 'aftertouch', value: a }); break;
+    case 0xE0: { const v = a | (b << 7); setBend((v - 8192) / (v > 8192 ? 8191 : 8192)); break; }
+  }
+}
+
+function panic() {
+  player.stop();
+  releaseAll();
+  audio.send({ type: 'panic' });
+  audio.flushFx();
+  arpNotes.clear();
+  kbd.clear();
+  setBend(0); setMod(0);
+}
+
+// ============================================================
+// Buttons
+// ============================================================
+let recording = false;
+function bindButtons() {
+  on('voice-prev', 'click', () => loadSlot(slot - 1));
+  on('voice-next', 'click', () => loadSlot(slot + 1));
+  on('algo-dec', 'click', () => edit((p) => { p.algorithm = (p.algorithm + 31) % 32; }, 'algo'));
+  on('algo-inc', 'click', () => edit((p) => { p.algorithm = (p.algorithm + 1) % 32; }, 'algo'));
+  on('undo-btn', 'click', undo);
+  on('mutate-btn', 'click', () => { usePatch(mutatePatch(patch)); audition(); });
+  on('random-btn', 'click', () => { usePatch(randomPatch()); audition(); });
+  on('osc-mode-btn', 'click', () => edit((p) => { p.ops[currentOp].oscMode ^= 1; }));
+  on('mute-btn', 'click', () => setMuted(muted ^ (1 << currentOp)));
+  on('lfo-sync-btn', 'click', () => edit((p) => { p.lfoSync = !p.lfoSync; }));
+  on('voice-name', 'input', () => { begin('name'); patch.name = $('voice-name').value; syncEdited(); idleDisplay(); });
+  on('voice-name', 'keydown', (e) => { if (e.key === 'Enter') e.target.blur(); });
+  on('store-btn', 'click', () => {
+    bank[slot] = structuredClone(patch);
+    save(); syncVoices(); syncEdited();
+    flash('STORED IN ' + (slot + 1), patch.name);
+  });
+  on('load-btn', 'click', () => $('file').click());
+  on('file', 'change', () => { const f = $('file').files[0]; if (f) openFile(f); $('file').value = ''; });
+  on('export-btn', 'click', () => { download(packBank(bank), 'opendx7-bank.syx'); flash('BANK EXPORTED', '32 voices, .syx'); });
+  on('reset-btn', 'click', () => {
+    if (!confirm('Replace all 32 voices with the built-in ones? Sounds you have stored in this browser will be lost. Export the bank first to keep them.')) return;
+    bank = generateFactoryPatches();
+    loadSlot(0);
+  });
+  on('share-btn', 'click', async () => {
+    const hash = patchToHash(patch);
+    setHash(hash);
+    try { await navigator.clipboard.writeText(location.href); flash('LINK COPIED', patch.name); }
+    catch { flash('LINK IN ADDRESS BAR', 'Copy it from there', 3000); }
+  });
+  on('panic-btn', 'click', () => { panic(); flash('ALL QUIET'); });
+  on('midi-btn', 'click', connectMidi);
+  on('rec-btn', 'click', async () => {
+    const b = $('rec-btn');
+    if (recording) {
+      recording = false; press(b, false); b.textContent = 'Record';
+      download(await audio.stopRecording(), `opendx7-${(patch.name || 'take').trim().replace(/[^\w-]+/g, '-').toLowerCase()}.wav`);
+      flash('RECORDING SAVED', 'WAV file');
+    } else {
+      try { await audio.startRecording(); } catch { return; }
+      recording = true; press(b, true); b.textContent = 'Stop';
+      flash('RECORDING', 'Press Stop to save');
+    }
+  });
+
+  on('mono-btn', 'click', () => { play.mono = !play.mono; sendPatch(); syncPlay(); save(); flash(play.mono ? 'MONO LEGATO' : 'POLY 16 VOICES'); });
+  on('arp-btn', 'click', () => { play.arp = !play.arp; sendArp(); syncPlay(); flash('ARPEGGIO ' + (play.arp ? 'ON' : 'OFF'), play.arp ? 'Hold a chord' : ''); });
+  on('latch-btn', 'click', () => { play.latch = !play.latch; sendArp(); syncPlay(); });
+
+  const sel = $('fx-preset');
+  for (const [id, p] of Object.entries(audio.FX_PRESETS)) sel.add(new Option(p.name, id));
+  sel.add(new Option('Custom', 'custom'));
+  sel.value = fxPreset in audio.FX_PRESETS ? fxPreset : 'custom';
+  sel.addEventListener('change', () => {
+    fxPreset = sel.value;
+    const { name, ...values } = audio.FX_PRESETS[sel.value] || { name: 'Custom' };
+    Object.assign(fx, values);
+    audio.setFx(values);
+    syncs.fx.forEach((s) => s());
+    save();
+    flash('EFFECTS', name);
+  });
+
+  const demo = $('demo-select');
+  demo.add(new Option('Play a demo…', ''));
+  for (const [id, title] of DEMOS) demo.add(new Option(title, id));
+  demo.addEventListener('change', () => playDemo(demo.value));
+
+  on('oct-up', 'click', () => setOctave(1));
+  on('oct-down', 'click', () => setOctave(-1));
+
+  window.addEventListener('dragover', (e) => { e.preventDefault(); document.body.classList.add('dropping'); });
+  window.addEventListener('dragleave', (e) => { if (!e.relatedTarget) document.body.classList.remove('dropping'); });
+  window.addEventListener('drop', (e) => {
+    e.preventDefault();
+    document.body.classList.remove('dropping');
+    if (e.dataTransfer.files[0]) openFile(e.dataTransfer.files[0]);
+  });
+  window.addEventListener('hashchange', () => { const p = hashToPatch(location.hash); if (p) usePatch(p); });
+}
+
+// A new sound is only a name until you hear it. Skipped if you are playing.
+let auditionTimer = 0;
+function audition() {
+  if (activeNotes.size || play.arp) return;
+  start();
+  clearTimeout(auditionTimer);
+  const notes = [48, 60, 64, 67];
+  notes.forEach((note) => audio.send({ type: 'noteOn', note, velocity: 96, direct: true }));
+  auditionTimer = setTimeout(() => notes.forEach((note) => audio.send({ type: 'noteOff', note, direct: true })), 700);
 }
 
 // ============================================================
 // Boot
 // ============================================================
-document.addEventListener('DOMContentLoaded', () => {
-  updatePatchSelect();
-
-  // Redraw the three visualizations whenever their box changes. Without this a
-  // canvas keeps whatever size it was first measured at, which on a cold load
-  // is the size it had before the stylesheet applied.
-  watchCanvas(document.getElementById('algo-canvas'), () => {
-    if (currentPatch) drawAlgorithm(document.getElementById('algo-canvas'), currentPatch.algorithm);
-  });
-  watchCanvas(document.getElementById('env-canvas'), updateEnv);
-  watchCanvas(document.getElementById('pitch-env-canvas'), updatePitchEnv);
-  // The visualizer redraws itself every frame, so it only needs its backing
-  // store kept level with its box; the idle grid does need one redraw.
-  const waveC = document.getElementById('waveform-canvas');
-  watchCanvas(waveC, () => {
-    if (sizeCanvasOnly(waveC) && !vizOn) {
-      drawGrid(waveC.getContext('2d'), waveC.width, waveC.height, 'WAVEFORM \u00b7 select a sound');
-    }
-  });
-
-  if (currentPatch === null) {
-    const idx = findPatchIndex(['Elec Piano 1', 'E.PIANO 1']);
-    const sel = document.getElementById('patch-select');
-    if (sel) sel.value = idx;
-    loadPatch(idx);
+audio.setListener((m) => {
+  if (m.type === 'levels') {
+    levels = m.levels;
+    if ($('voice-count').textContent !== String(m.voices)) $('voice-count').textContent = m.voices;
+  } else if (m.type === 'arpNote') {
+    if (m.on) arpNotes.add(m.note); else arpNotes.delete(m.note);
+    light(m.note);
   }
-
-  // Idle visualizer
-  const wC = document.getElementById('waveform-canvas');
-  if (wC) drawGrid(wC.getContext('2d'), wC.width, wC.height, 'WAVEFORM · select a sound');
-
-  // Keyboard sizing
-  function resizeKbd() {
-    const kbd = document.getElementById('keyboard');
-    const strip = document.querySelector('.perf-strip');
-    if (kbd) {
-      const stripW = strip ? strip.offsetWidth : 0;
-      kbd.width = window.innerWidth - stripW;
-      kbd.height = 200;
-    }
-  }
-  const waitKbd = setInterval(() => {
-    if (customElements.get('webaudio-keyboard')) { clearInterval(waitKbd); resizeKbd(); }
-  }, 50);
-  setTimeout(resizeKbd, 2000); // fallback
-  window.addEventListener('resize', resizeKbd);
-
-  setup();
-  setupWheels();
-  initKnobs();
-  updateUI();
-
-  initMIDI();
 });
+
+const shared = hashToPatch(location.hash);
+slot = Number.isInteger(saved.slot) && bank[saved.slot] ? saved.slot : 0;
+patch = structuredClone(shared || bank[slot]);
+
+$('op-tabs').append(...[1, 2, 3, 4, 5, 6].map((n) => {
+  const b = document.createElement('button');
+  b.textContent = n;
+  b.addEventListener('click', () => { currentOp = 6 - n; syncOp(); });
+  return b;
+}));
+kbd = createKeyboard($('keys'), { on: noteOn, off: noteOff });
+labelKeys();
+buildParams();
+buildEnvelopes();
+buildChart();
+bindButtons();
+bindKeyboard();
+bindWheel('bend', (v) => setBend(v * 2 - 1), () => setBend(0));
+bindWheel('mod', (v) => setMod(Math.round(v * 127)));
+setBend(0, false);
+audio.setFx(fx);
+sendPatch();
+sendArp();
+syncAll();
+syncPlay();
+$('undo-btn').disabled = true;
+idleDisplay();
+if (shared) flash('SHARED SOUND', patch.name, 3000);
+runStage();
+
+// Reconnect silently if MIDI was allowed before; otherwise wait to be asked.
+navigator.permissions?.query({ name: 'midi' }).then((p) => { if (p.state === 'granted') connectMidi(); }).catch(() => {});
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js');

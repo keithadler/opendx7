@@ -1,6 +1,7 @@
 // OpenDX7 — FM Synthesizer (MIT License)
 // Copyright (c) 2026 Keith Adler
-// DX7 Algorithm visualization — high-DPI aware
+// The algorithm stage: six operators, how they are wired, and what each one is
+// doing right now. Also draws the small diagrams on the algorithm chart.
 
 // Topology of the 32 DX7 algorithms, derived from the engine's routing table
 // (ALGOS in dx7-processor.js). Each chain lists ops top→bottom; consecutive
@@ -44,135 +45,173 @@ const ALGO_DEFS = [
 
 import { fitCanvas } from './canvas-fit.js';
 
-export function drawAlgorithm(canvas, algoIndex) {
+// Feedback normally loops an operator onto itself. Algorithms 4 and 6 send it
+// round a whole stack instead.
+const FEEDBACK_SOURCE = { 3: 4, 5: 5 };
+
+export function topology(algo) {
+  const { carriers, chains, fb } = ALGO_DEFS[algo];
+  const edges = [];
+  for (const c of chains) for (let i = 0; i + 1 < c.length; i++) edges.push([c[i], c[i + 1]]);
+  return { carriers, edges, feedback: [FEEDBACK_SOURCE[algo] || fb, fb] };
+}
+
+// Place operators on a grid: carriers on row 0, each modulator one row above
+// what it drives, parents centred over their children. Memoised.
+const layouts = [];
+export function layout(algo) {
+  if (layouts[algo]) return layouts[algo];
+  const { carriers, edges, feedback } = topology(algo);
+  const pos = {};
+  const targets = (n) => edges.filter((e) => e[0] === n).map((e) => e[1]);
+  const mods = (n) => edges.filter((e) => e[1] === n).map((e) => e[0]).sort((a, b) => a - b);
+  const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
+  let cols = 0;
+  const place = (n, row) => {
+    const own = mods(n).filter((m) => targets(m).length === 1);
+    const xs = own.map((m) => place(m, row + 1));
+    pos[n] = { x: xs.length ? mean(xs) : cols++, row };
+    return pos[n].x;
+  };
+  for (const c of carriers) place(c, 0);
+  for (let n = 1; n <= 6; n++) { // a modulator shared by several carriers
+    if (!pos[n]) pos[n] = { x: mean(targets(n).map((t) => pos[t].x)), row: 1 };
+  }
+  const rows = Math.max(...Object.values(pos).map((p) => p.row)) + 1;
+  return (layouts[algo] = { pos, cols, rows, carriers, edges, feedback });
+}
+
+const C = {
+  teal: '#35c9b5', rose: '#ec7f98', print: '#eadfcd', muted: '#a4968a',
+  key: '#3a322e', wire: '#6b5d54', ground: '#171311',
+};
+const rgba = (hex, a) => `rgba(${parseInt(hex.slice(1, 3), 16)},${parseInt(hex.slice(3, 5), 16)},${parseInt(hex.slice(5, 7), 16)},${a})`;
+
+export function drawThumb(canvas, algo) {
   const fit = fitCanvas(canvas);
-  if (!fit) return;                 // no box yet; the observer will call back
-  const { ctx, w, h } = fit;
+  if (!fit) return;
+  const { ctx, w, h } = fit, { pos, cols, rows, carriers, edges, feedback } = layout(algo);
+  const s = 10, gx = Math.min(15, (w - 8) / cols), gy = Math.min(16, (h - 10) / rows);
+  const X = (n) => w / 2 + (pos[n].x - (cols - 1) / 2) * gx;
+  const Y = (n) => h - 11 - pos[n].row * gy;
+  ctx.strokeStyle = C.muted; ctx.lineWidth = 1;
+  const line = (x1, y1, x2, y2) => { ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke(); };
+  for (const [a, b] of edges) line(X(a), Y(a), X(b), Y(b));
+  for (const c of carriers) line(X(c), Y(c), X(c), h - 2);
+  line(X(carriers[0]), h - 2, X(carriers[carriers.length - 1]), h - 2);
+  ctx.strokeRect(X(feedback[1]) - s / 2 - 2.5, Y(feedback[1]) - s / 2 - 2.5, s + 5, s + 5 + (pos[feedback[1]].row - pos[feedback[0]].row) * gy);
+  ctx.font = '600 8px Helvetica, Arial, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  for (let n = 1; n <= 6; n++) {
+    ctx.fillStyle = carriers.includes(n) ? C.teal : C.rose;
+    ctx.fillRect(X(n) - s / 2, Y(n) - s / 2, s, s);
+    ctx.fillStyle = C.ground;
+    ctx.fillText(n, X(n), Y(n) + 0.5);
+  }
+}
 
-  const algo = ALGO_DEFS[algoIndex];
-  if (!algo) return;
+const smooth = [0, 0, 0, 0, 0, 0];
 
-  const boxW = Math.min(28, w / 8);
-  const boxH = Math.min(18, h / 5);
-  const gapX = boxW * 0.3;
-  const gapY = boxH * 0.35;
+// view: { patch, op, muted (bitmask of ops[] indices), levels, scope, time, still }
+// Returns the operator boxes, for hit testing.
+export function drawStage(canvas, view) {
+  const fit = fitCanvas(canvas);
+  if (!fit) return [];
+  const { ctx, w, h } = fit, { patch, time } = view;
+  const { pos, cols, rows, carriers, edges, feedback } = layout(patch.algorithm);
+  const scopeH = Math.max(48, h * 0.2), top = 14, field = h - scopeH - top;
+  const gx = Math.min(150, (w - 32) / Math.max(cols, 2)), gy = Math.min(84, field / rows);
+  const bw = Math.min(104, gx - 14), bh = Math.min(52, gy - 18);
+  const X = (n) => w / 2 + (pos[n].x - (cols - 1) / 2) * gx;
+  const Y = (n) => h - scopeH - 16 - bh / 2 - pos[n].row * gy;
+  const out = h - scopeH / 2;
 
-  const chains = algo.chains;
-  const numChains = chains.length;
-  let maxLen = 0;
-  for (const c of chains) maxLen = Math.max(maxLen, c.length);
+  for (let i = 0; i < 6; i++) {
+    // gain runs 0..2 and is exponential in level; compress it for the eye
+    const target = Math.min(1, Math.sqrt((view.levels[i] || 0) / 2));
+    smooth[i] += (target - smooth[i]) * (target > smooth[i] ? 0.6 : 0.16);
+  }
+  const level = (n) => smooth[6 - n];
 
-  const totalW = numChains * (boxW + gapX) - gapX;
-  const totalH = maxLen * (boxH + gapY) - gapY;
-  const startX = (w - totalW) / 2;
-  const startY = (h - totalH - 14) / 2;
+  const wire = (pts, colour, lv) => {
+    const path = () => { ctx.beginPath(); pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y))); };
+    ctx.lineJoin = 'round'; ctx.setLineDash([]);
+    ctx.strokeStyle = C.wire; ctx.lineWidth = 2; path(); ctx.stroke();
+    if (lv < 0.02) return;
+    ctx.strokeStyle = rgba(colour, 0.25 + lv * 0.75); ctx.lineWidth = 2 + lv * 3; ctx.lineCap = 'round';
+    ctx.setLineDash([2, 10]); ctx.lineDashOffset = view.still ? 0 : -time * 0.05;
+    path(); ctx.stroke(); ctx.setLineDash([]);
+  };
 
-  const positions = {};
-  for (let ci = 0; ci < chains.length; ci++) {
-    const chain = chains[ci];
-    const x = startX + ci * (boxW + gapX);
-    for (let oi = 0; oi < chain.length; oi++) {
-      const opNum = chain[oi];
-      const y = startY + oi * (boxH + gapY);
-      if (!positions[opNum]) {
-        positions[opNum] = { x: x + boxW / 2, y: y + boxH / 2 };
-      }
+  // Output: the carriers land on the live waveform.
+  const xs = carriers.map(X);
+  for (const c of carriers) wire([[X(c), Y(c) + bh / 2], [X(c), out]], C.teal, level(c));
+  ctx.fillStyle = 'rgba(0,0,0,.28)';
+  ctx.fillRect(0, h - scopeH, w, scopeH);
+  ctx.strokeStyle = C.teal; ctx.lineWidth = 2; ctx.lineJoin = 'round';
+  ctx.beginPath();
+  const data = view.scope;
+  if (data) {
+    // Start on a rising zero crossing so a steady note stands still.
+    let start = 0;
+    for (let i = 1; i < data.length / 2; i++) if (data[i - 1] <= 0 && data[i] > 0) { start = i; break; }
+    const n = data.length / 2;
+    for (let x = 0; x <= w; x += 1.5) {
+      const v = data[start + Math.floor((x / w) * (n - 1))];
+      ctx.lineTo(x, out - Math.tanh(v * 2.6) * (scopeH / 2 - 5));
+    }
+  } else { ctx.moveTo(0, out); ctx.lineTo(w, out); }
+  ctx.stroke();
+  if (!data) for (const x of xs) { ctx.fillStyle = C.teal; ctx.beginPath(); ctx.arc(x, out, 4, 0, 7); ctx.fill(); }
+
+  for (const [a, b] of edges) {
+    const y1 = Y(a) + bh / 2, y2 = Y(b) - bh / 2, mid = (y1 + y2) / 2;
+    wire([[X(a), y1], [X(a), mid], [X(b), mid], [X(b), y2]], C.rose, level(a));
+  }
+
+  // Feedback loop, right-hand side.
+  {
+    const [src, dst] = feedback, on = patch.feedback > 0;
+    const x = X(dst) + bw / 2, r = x + 8, y1 = Y(src) + bh / 4, y2 = Y(dst) - bh / 2 - 8;
+    wire([[x, y1], [r, y1], [r, y2], [X(dst), y2], [X(dst), y2 + 8]], C.print, on ? level(src) * patch.feedback / 7 : 0);
+  }
+
+  const boxes = [];
+  for (let n = 1; n <= 6; n++) {
+    const i = 6 - n, op = patch.ops[i], x = X(n) - bw / 2, y = Y(n) - bh / 2;
+    const colour = carriers.includes(n) ? C.teal : C.rose;
+    const off = (view.muted >> i) & 1, lv = off ? 0 : level(n);
+    boxes.push({ index: i, x, y, w: bw, h: bh });
+
+    ctx.beginPath(); ctx.roundRect(x, y, bw, bh, 5);
+    ctx.fillStyle = C.key; ctx.fill();
+    ctx.save(); ctx.clip();
+    ctx.fillStyle = rgba(colour, 0.16 + lv * 0.84); ctx.fillRect(x, y, bw, bh);
+    ctx.fillStyle = 'rgba(0,0,0,.35)'; ctx.fillRect(x, y + bh - 5, bw, 5);
+    ctx.fillStyle = off ? C.wire : colour; ctx.fillRect(x, y + bh - 5, bw * op.outputLevel / 99, 5);
+    ctx.restore();
+    if (i === view.op) {
+      ctx.strokeStyle = C.print; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.roundRect(x - 3, y - 3, bw + 6, bh + 6, 7); ctx.stroke();
+    }
+
+    const ink = lv > 0.45 ? C.ground : off ? C.muted : C.print;
+    ctx.fillStyle = ink; ctx.textBaseline = 'middle';
+    const big = Math.min(24, bh * 0.52), cy = y + (bh - 5) / 2 + 0.5;
+    ctx.font = `700 ${big}px "Helvetica Neue", Helvetica, Arial, sans-serif`;
+    ctx.textAlign = 'left'; ctx.fillText(n, x + 9, cy);
+    if (bw > 58) {
+      ctx.font = `500 ${Math.min(13, bh * 0.32)}px "Helvetica Neue", Helvetica, Arial, sans-serif`;
+      ctx.textAlign = 'right'; ctx.fillText(off ? 'muted' : pitchText(op), x + bw - 8, cy);
     }
   }
+  return boxes;
+}
 
-  // Connections
-  ctx.strokeStyle = '#444';
-  ctx.lineWidth = 1.5;
-  for (const chain of chains) {
-    for (let i = 0; i < chain.length - 1; i++) {
-      const from = positions[chain[i]];
-      const to = positions[chain[i + 1]];
-      if (from && to) {
-        ctx.beginPath();
-        ctx.moveTo(from.x, from.y + boxH / 2);
-        ctx.lineTo(to.x, to.y - boxH / 2);
-        ctx.stroke();
-      }
-    }
+// "×14" or "440 Hz", whichever way this operator is tuned.
+export function pitchText(op) {
+  if (op.oscMode) {
+    const hz = 10 ** ((op.freqCoarse & 3) + op.freqFine / 100);
+    return (hz < 10 ? hz.toFixed(2) : hz < 100 ? hz.toFixed(1) : Math.round(hz)) + ' Hz';
   }
-
-  // Feedback arc
-  if (algo.fb) {
-    const p = positions[algo.fb];
-    if (p) {
-      ctx.strokeStyle = '#666';
-      ctx.lineWidth = 1;
-      ctx.setLineDash([2, 2]);
-      ctx.beginPath();
-      ctx.arc(p.x + boxW / 2 + 3, p.y, 7, -Math.PI * 0.7, Math.PI * 0.7);
-      ctx.stroke();
-      ctx.setLineDash([]);
-    }
-  }
-
-  // Operator boxes
-  for (let op = 1; op <= 6; op++) {
-    const p = positions[op];
-    if (!p) continue;
-    const isCar = algo.carriers.includes(op);
-
-    ctx.fillStyle = isCar ? '#1a2a3a' : '#151515';
-    ctx.strokeStyle = isCar ? '#4af' : '#444';
-    ctx.lineWidth = isCar ? 1.5 : 1;
-    ctx.beginPath();
-    const r = 3;
-    const x = p.x - boxW / 2, y = p.y - boxH / 2;
-    ctx.moveTo(x + r, y);
-    ctx.lineTo(x + boxW - r, y); ctx.arcTo(x + boxW, y, x + boxW, y + r, r);
-    ctx.lineTo(x + boxW, y + boxH - r); ctx.arcTo(x + boxW, y + boxH, x + boxW - r, y + boxH, r);
-    ctx.lineTo(x + r, y + boxH); ctx.arcTo(x, y + boxH, x, y + boxH - r, r);
-    ctx.lineTo(x, y + r); ctx.arcTo(x, y, x + r, y, r);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-
-    ctx.fillStyle = isCar ? '#fff' : '#888';
-    ctx.font = `bold ${Math.round(boxH * 0.55)}px Inter, system-ui, sans-serif`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(op.toString(), p.x, p.y);
-  }
-
-  // Output bar
-  const outY = startY + (maxLen - 1) * (boxH + gapY) + boxH / 2 + gapY + 2;
-  for (const c of algo.carriers) {
-    const p = positions[c];
-    if (p) {
-      ctx.strokeStyle = '#4af';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.moveTo(p.x, p.y + boxH / 2);
-      ctx.lineTo(p.x, outY);
-      ctx.stroke();
-    }
-  }
-
-  const xs = algo.carriers.map(c => positions[c]?.x).filter(Boolean);
-  if (xs.length > 0) {
-    const minX = Math.min(...xs) - 4;
-    const maxX = Math.max(...xs) + 4;
-    ctx.strokeStyle = '#4af';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(minX, outY);
-    ctx.lineTo(maxX, outY);
-    ctx.stroke();
-
-    const midX = (minX + maxX) / 2;
-    ctx.beginPath();
-    ctx.moveTo(midX, outY);
-    ctx.lineTo(midX, outY + 8);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.moveTo(midX - 3, outY + 5);
-    ctx.lineTo(midX, outY + 10);
-    ctx.lineTo(midX + 3, outY + 5);
-    ctx.fillStyle = '#4af';
-    ctx.fill();
-  }
+  return '×' + +((op.freqCoarse || 0.5) * (1 + op.freqFine / 100)).toFixed(2);
 }

@@ -341,9 +341,7 @@ function updateChordDisplay() {
   const suggestions = suggestNextChords(key, chord);
   const nextEl = document.getElementById('next-chords');
   if (nextEl && suggestions.length > 0) {
-    const colors = ['#4f4', '#ee4', '#f64'];
-    nextEl.innerHTML = suggestions.map((s, i) =>
-      `<span class="next-chord" style="color:${colors[i]}">${s}</span>`).join('');
+    nextEl.innerHTML = suggestions.map((s) => `<span class="next-chord">${s}</span>`).join('');
   }
 
   if (recentEl) {

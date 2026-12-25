@@ -4,265 +4,128 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>OpenDX7 — FM Synthesizer</title>
-  <script src="https://g200kg.github.io/webaudio-controls/webaudio-controls.js"></script>
+  <meta name="description" content="A Yamaha DX7 in your browser. Six-operator FM, all 32 algorithms, loads real .SYX banks, plays from MIDI, touch or your computer keyboard.">
+  <meta name="theme-color" content="#2b2522">
+  <link rel="icon" href="favicon.ico">
+  <link rel="manifest" href="manifest.webmanifest">
   <link rel="stylesheet" href="css/style.css">
 </head>
 <body>
-  <div id="app">
+<div id="app">
 
-    <div class="header-bar">
-      <div class="brand">Open<span>DX7</span></div>
-      <div class="patch-controls">
-        <button id="patch-prev" class="patch-nav" title="Previous sound">◀</button>
-        <select id="patch-select"></select>
-        <button id="patch-next" class="patch-nav" title="Next sound">▶</button>
-        <button id="load-syx-btn">LOAD SYX</button>
-        <input type="file" id="syx-file" accept=".syx,.SYX" hidden>
-        <button id="save-patch-btn" title="Save current patch">SAVE</button>
-        <input type="text" id="voice-name" class="voice-name" maxlength="10" value="" placeholder="Voice Name" title="Edit voice name">
-        <select id="demo-select" class="demo-select">
-          <option value="">▶ Demo</option>
-          <option value="midi/gymnopedie1.mid" data-patch="E.PIANO 1,Crystal Keys">Gymnopédie No. 1 · E.Piano</option>
-          <option value="midi/solace.mid" data-patch="PIANO 1,Elec Piano 1">Solace · Piano 1</option>
-          <option value="midi/raindrop-prelude.mid" data-patch="PIANO 2,Elec Piano 2">Raindrop Prelude · Piano 2</option>
-          <option value="midi/prelude-e-minor.mid" data-patch="STRINGS 1,String Pad">Prelude in E minor · Strings</option>
-          <option value="midi/bach-prelude-c.mid" data-patch="HARPSICH 1,Harpsichord">Bach Prelude in C · Harpsichord</option>
-          <option value="midi/maple-leaf-rag.mid" data-patch="CLAV 1,Clavinet">Maple Leaf Rag · Clav</option>
-          <option value="midi/entertainer.mid" data-patch="MARIMBA,Mallet Hit">The Entertainer · Marimba</option>
-          <option value="midi/prelude-a-major.mid" data-patch="VIBE 1,Soft Mallet">Prelude in A · Vibes</option>
-        </select>
-        <button id="panic-btn" class="panic">PANIC</button>
-      </div>
-      <div class="credit">by Keith Adler</div>
+  <header>
+    <div class="brand">
+      <h1>OpenDX7</h1>
+      <p>Digital programmable algorithm synthesizer</p>
     </div>
-
-    <div class="scroll-area">
-
-      <!-- Row 1: Algorithm + Operator -->
-      <div class="panels">
-        <div class="panel compact">
-          <div class="panel-title">Algorithm</div>
-          <div class="algo-row">
-            <button class="nav-btn" id="algo-dec">◀</button>
-            <div class="lcd" id="algo-num">1</div>
-            <button class="nav-btn" id="algo-inc">▶</button>
-          </div>
-          <canvas id="algo-canvas" width="200" height="80"></canvas>
-          <div class="param-row">
-            <div class="param">
-              <div class="knob" id="feedback" data-min="0" data-max="7" data-value="0" data-color="#4af" data-size="42"></div>
-              <div class="param-label">Feedback</div>
-            </div>
-            <div class="param">
-              <div class="knob global-knob" data-param="transpose" data-min="0" data-max="48" data-value="24" data-color="#888" data-size="36"></div>
-              <div class="param-label">Transpose</div>
-            </div>
-          </div>
-        </div>
-
-        <div class="panel wide compact">
-          <div class="panel-title">
-            Operator
-            <div class="op-tabs">
-              <!-- data-op is the ops[] index (msfa/Dexed order: ops[5] = OP1) -->
-              <button class="op-tab active" data-op="5" title="Click=select, Shift+Click=mute">1</button>
-              <button class="op-tab" data-op="4">2</button>
-              <button class="op-tab" data-op="3">3</button>
-              <button class="op-tab" data-op="2">4</button>
-              <button class="op-tab" data-op="1">5</button>
-              <button class="op-tab" data-op="0">6</button>
-            </div>
-          </div>
-
-          <div class="op-layout">
-
-            <div class="op-group op-level-group">
-              <div class="param">
-                <div class="knob op-knob" data-param="outputLevel" data-min="0" data-max="99" data-value="0" data-color="#4f4" data-size="42"></div>
-                <div class="param-label">Output Level</div>
-              </div>
-              <div class="op-mode-row">
-                <button class="mode-btn" id="osc-mode-btn" title="Toggle Ratio/Fixed">RATIO</button>
-              </div>
-            </div>
-
-            <div class="op-group op-env-group">
-              <div class="group-label">Envelope</div>
-              <canvas id="env-canvas" width="280" height="48"></canvas>
-              <div class="param-row">
-                <div class="param"><div class="knob op-knob" data-param="egRate1" data-min="0" data-max="99" data-value="99" data-color="#4af" data-size="42"></div><div class="param-label">Attack</div></div>
-                <div class="param"><div class="knob op-knob" data-param="egRate2" data-min="0" data-max="99" data-value="99" data-color="#4af" data-size="42"></div><div class="param-label">Decay</div></div>
-                <div class="param"><div class="knob op-knob" data-param="egRate3" data-min="0" data-max="99" data-value="99" data-color="#4af" data-size="42"></div><div class="param-label">Sustain</div></div>
-                <div class="param"><div class="knob op-knob" data-param="egRate4" data-min="0" data-max="99" data-value="99" data-color="#4af" data-size="42"></div><div class="param-label">Release</div></div>
-              </div>
-              <div class="param-row">
-                <div class="param"><div class="knob op-knob" data-param="egLevel1" data-min="0" data-max="99" data-value="99" data-color="#f84" data-size="42"></div><div class="param-label">L1</div></div>
-                <div class="param"><div class="knob op-knob" data-param="egLevel2" data-min="0" data-max="99" data-value="99" data-color="#f84" data-size="42"></div><div class="param-label">L2</div></div>
-                <div class="param"><div class="knob op-knob" data-param="egLevel3" data-min="0" data-max="99" data-value="99" data-color="#f84" data-size="42"></div><div class="param-label">L3</div></div>
-                <div class="param"><div class="knob op-knob" data-param="egLevel4" data-min="0" data-max="99" data-value="0" data-color="#f84" data-size="42"></div><div class="param-label">L4</div></div>
-              </div>
-            </div>
-
-            <div class="op-group op-freq-group">
-              <div class="group-label">Frequency</div>
-              <div class="param-row">
-                <div class="param"><div class="knob op-knob" data-param="freqCoarse" data-min="0" data-max="31" data-value="1" data-color="#aaa" data-size="42"></div><div class="param-label" id="freq-coarse-label">Ratio</div></div>
-                <div class="param"><div class="knob op-knob" data-param="freqFine" data-min="0" data-max="99" data-value="0" data-color="#aaa" data-size="42"></div><div class="param-label">Fine</div></div>
-                <div class="param"><div class="knob op-knob" data-param="detune" data-min="0" data-max="14" data-value="7" data-color="#aaa" data-size="42"></div><div class="param-label">Detune</div></div>
-              </div>
-              <div class="group-label">Sensitivity</div>
-              <div class="param-row">
-                <div class="param"><div class="knob op-knob" data-param="velSensitivity" data-min="0" data-max="7" data-value="0" data-color="#888" data-size="42"></div><div class="param-label">Velocity</div></div>
-                <div class="param"><div class="knob op-knob" data-param="ampModSens" data-min="0" data-max="3" data-value="0" data-color="#888" data-size="42"></div><div class="param-label">Amp Mod</div></div>
-                <div class="param"><div class="knob op-knob" data-param="kbdRateScaling" data-min="0" data-max="7" data-value="0" data-color="#888" data-size="42"></div><div class="param-label">Key Rate</div></div>
-              </div>
-              <div class="group-label">Key Scaling</div>
-              <div class="param-row">
-                <div class="param"><div class="knob op-knob" data-param="kbdLevelScaleBP" data-min="0" data-max="99" data-value="39" data-color="#666" data-size="36"></div><div class="param-label">Break Pt</div></div>
-                <div class="param"><div class="knob op-knob" data-param="kbdLevelScaleLD" data-min="0" data-max="99" data-value="0" data-color="#666" data-size="36"></div><div class="param-label">L Depth</div></div>
-                <div class="param"><div class="knob op-knob" data-param="kbdLevelScaleRD" data-min="0" data-max="99" data-value="0" data-color="#666" data-size="36"></div><div class="param-label">R Depth</div></div>
-              </div>
-            </div>
-
-          </div>
-        </div>
-      </div>
-
-      <!-- Row 2: Output, Harmony, LFO, Pitch Env, Effects -->
-      <div class="panels">
-        <div class="panel fx-custom compact">
-          <div class="panel-title">Output</div>
-          <canvas id="waveform-canvas" width="220" height="50"></canvas>
-          <div class="output-stats">
-            <div class="stat-row">
-              <span class="stat-label">PEAK</span>
-              <div class="stat-meter"><div class="stat-fill peak-fill" id="peak-fill"></div></div>
-              <span class="stat-val" id="peak-db">-∞ dB</span>
-            </div>
-            <div class="stat-row">
-              <span class="stat-label">RMS</span>
-              <div class="stat-meter"><div class="stat-fill rms-fill" id="rms-fill"></div></div>
-              <span class="stat-val" id="rms-db">-∞ dB</span>
-            </div>
-          </div>
-          <div class="voice-row">
-            <span class="stat-label">VOICES</span>
-            <div class="voice-dots" id="voice-dots"></div>
-          </div>
-        </div>
-
-        <div class="panel chord-panel compact">
-          <div class="panel-title">Detected</div>
-          <div class="detect-row">
-            <span class="detect-label">CHORD</span>
-            <span class="detect-value" id="chord-display">—</span>
-          </div>
-          <div class="detect-row">
-            <span class="detect-label">KEY</span>
-            <span class="detect-value" id="key-value">—</span>
-          </div>
-          <div class="detect-row next-row">
-            <span class="detect-label">NEXT</span>
-            <span class="detect-next" id="next-chords">—</span>
-          </div>
-        </div>
-
-        <div class="panel compact">
-          <div class="panel-title">LFO</div>
-          <div class="param-row">
-            <div class="param"><div class="knob global-knob" data-param="lfoSpeed" data-min="0" data-max="99" data-value="0" data-color="#4af" data-size="48"></div><div class="param-label">Speed</div></div>
-            <div class="param"><div class="knob global-knob" data-param="lfoDelay" data-min="0" data-max="99" data-value="0" data-color="#4af" data-size="48"></div><div class="param-label">Delay</div></div>
-          </div>
-          <div class="param-row">
-            <div class="param"><div class="knob global-knob" data-param="lfoPitchModDepth" data-min="0" data-max="99" data-value="0" data-color="#f84" data-size="48"></div><div class="param-label">Pitch Depth</div></div>
-            <div class="param"><div class="knob global-knob" data-param="lfoAmpModDepth" data-min="0" data-max="99" data-value="0" data-color="#f84" data-size="48"></div><div class="param-label">Amp Depth</div></div>
-          </div>
-          <div class="param-row">
-            <div class="param">
-              <select class="sel global-sel" data-param="lfoWave">
-                <option value="0">Triangle</option><option value="1">Saw ↓</option><option value="2">Saw ↑</option>
-                <option value="3">Square</option><option value="4">Sine</option><option value="5">S&amp;H</option>
-              </select>
-              <div class="param-label">Wave</div>
-            </div>
-            <div class="param"><div class="knob global-knob" data-param="pitchModSens" data-min="0" data-max="7" data-value="0" data-color="#888" data-size="42"></div><div class="param-label">Pitch Sens</div></div>
-            <div class="param"><button class="mode-btn" id="lfo-sync-btn" title="LFO key sync">SYNC</button></div>
-          </div>
-        </div>
-
-        <div class="panel compact">
-          <div class="panel-title">Pitch Envelope</div>
-          <canvas id="pitch-env-canvas" width="240" height="50"></canvas>
-          <div class="param-row">
-            <div class="param"><div class="knob global-knob" data-param="pitchEgR1" data-min="0" data-max="99" data-value="99" data-color="#4af" data-size="42"></div><div class="param-label">R1</div></div>
-            <div class="param"><div class="knob global-knob" data-param="pitchEgR2" data-min="0" data-max="99" data-value="99" data-color="#4af" data-size="42"></div><div class="param-label">R2</div></div>
-            <div class="param"><div class="knob global-knob" data-param="pitchEgR3" data-min="0" data-max="99" data-value="99" data-color="#4af" data-size="42"></div><div class="param-label">R3</div></div>
-            <div class="param"><div class="knob global-knob" data-param="pitchEgR4" data-min="0" data-max="99" data-value="99" data-color="#4af" data-size="42"></div><div class="param-label">R4</div></div>
-          </div>
-          <div class="param-row">
-            <div class="param"><div class="knob global-knob" data-param="pitchEgL1" data-min="0" data-max="99" data-value="50" data-color="#f84" data-size="42"></div><div class="param-label">L1</div></div>
-            <div class="param"><div class="knob global-knob" data-param="pitchEgL2" data-min="0" data-max="99" data-value="50" data-color="#f84" data-size="42"></div><div class="param-label">L2</div></div>
-            <div class="param"><div class="knob global-knob" data-param="pitchEgL3" data-min="0" data-max="99" data-value="50" data-color="#f84" data-size="42"></div><div class="param-label">L3</div></div>
-            <div class="param"><div class="knob global-knob" data-param="pitchEgL4" data-min="0" data-max="99" data-value="50" data-color="#f84" data-size="42"></div><div class="param-label">L4</div></div>
-          </div>
-        </div>
-
-        <div class="panel compact">
-          <div class="panel-title">Performance</div>
-          <div class="param-row">
-            <div class="param"><div class="knob global-knob" data-param="portamentoTime" data-min="0" data-max="99" data-value="0" data-color="#888" data-size="36"></div><div class="param-label">Porta</div></div>
-            <div class="param"><div class="knob global-knob" data-param="pitchBendRange" data-min="0" data-max="12" data-value="2" data-color="#888" data-size="36"></div><div class="param-label">PB Range</div></div>
-          </div>
-          <div class="param-row">
-            <button class="mode-btn" id="poly-mode-btn" title="Poly/Mono">POLY</button>
-          </div>
-        </div>
-
-        <div class="panel fx-custom compact">
-          <div class="panel-title">Effects</div>
-          <select id="fx-preset" class="fx-select">
-            <option value="dry">Dry (No Effects)</option>
-            <option value="small-room">Small Room</option>
-            <option value="studio" selected>Studio</option>
-            <option value="concert-hall">Concert Hall</option>
-            <option value="cathedral">Cathedral</option>
-            <option value="plate">Plate Reverb</option>
-            <option value="slapback">Slapback Echo</option>
-            <option value="tape-delay">Tape Delay</option>
-            <option value="ping-pong">Ping Pong Delay</option>
-            <option value="ambient">Ambient Wash</option>
-            <option value="80s-shimmer">80s Shimmer</option>
-            <option value="spring">Spring Reverb</option>
-          </select>
-          <div class="fx-desc" id="fx-desc">Balanced reverb + subtle delay. Good for everything.</div>
-        </div>
-      </div>
-
+    <div class="lcd-frame">
+      <button id="voice-prev" class="key-btn" aria-label="Previous voice">◀</button>
+      <canvas id="lcd" role="img" aria-label="Display"></canvas>
+      <button id="voice-next" class="key-btn" aria-label="Next voice">▶</button>
     </div>
-
-    <div class="keyboard-dock" id="keyboard-dock">
-      <div class="perf-strip">
-        <div class="wheel-group">
-          <div class="wheel-label">BEND</div>
-          <div class="wheel-track" id="pitch-bend-track">
-            <div class="wheel-center-mark"></div>
-            <div class="wheel-thumb" id="pitch-bend-thumb"></div>
-          </div>
-        </div>
-        <div class="wheel-group">
-          <div class="wheel-label">MOD</div>
-          <div class="wheel-track mod-track" id="mod-wheel-track">
-            <div class="wheel-thumb" id="mod-wheel-thumb" style="bottom:0"></div>
-          </div>
-        </div>
-      </div>
-      <webaudio-keyboard id="keyboard" keys="61" min="36" height="200"
-        colors="#222;#f8f8f8;#ddd;#333;#111;#6af;#48d;#46a;#238"></webaudio-keyboard>
+    <dl class="harmony" aria-label="Detected harmony">
+      <div><dt>Chord</dt><dd id="chord-display">—</dd></div>
+      <div><dt>Key</dt><dd id="key-value">—</dd></div>
+      <div><dt>Try next</dt><dd id="next-chords">—</dd></div>
+    </dl>
+    <div class="actions">
+      <select id="demo-select" aria-label="Play a demo piece"></select>
+      <button id="rec-btn">Record</button>
+      <button id="midi-btn">MIDI</button>
+      <button id="share-btn" title="Copy a link that contains this sound">Share</button>
+      <button id="panic-btn" title="Silence everything">Panic</button>
     </div>
+  </header>
 
-  </div>
-  <script type="module" src="js/main.js"></script>
+  <main>
+    <section class="bank" aria-label="Voices">
+      <div class="bar">
+        <h2>Voices</h2>
+        <input id="voice-name" maxlength="10" aria-label="Voice name" spellcheck="false" autocomplete="off">
+        <button id="store-btn" title="Save this sound into the selected button, in this browser">Store</button>
+        <span class="gap"></span>
+        <button id="load-btn" title="Open a DX7 .syx bank or voice, or a .mid file. You can also drop one anywhere.">Open .syx</button>
+        <button id="export-btn" title="Download all 32 voices as a standard DX7 bank">Export bank</button>
+        <button id="reset-btn" title="Go back to the built-in voices">Built-in voices</button>
+        <input type="file" id="file" accept=".syx,.mid,.midi" hidden>
+      </div>
+      <div class="voices" id="voices"></div>
+    </section>
+
+    <section class="stage" aria-label="Algorithm">
+      <div class="bar">
+        <h2>Algorithm</h2>
+        <button id="algo-dec" class="key-btn" aria-label="Previous algorithm">◀</button>
+        <output id="algo-num">1</output>
+        <button id="algo-inc" class="key-btn" aria-label="Next algorithm">▶</button>
+        <button id="algo-chart-btn">Chart</button>
+        <span class="gap"></span>
+        <button id="undo-btn" title="Undo (Ctrl or Cmd + Z)">Undo</button>
+        <button id="mutate-btn" title="Make a close relative of this sound">Mutate</button>
+        <button id="random-btn" title="Invent a new sound">Invent</button>
+      </div>
+      <canvas id="stage" aria-label="Live operator diagram. Use the operator tabs to select an operator."
+        title="Click an operator to edit it, drag sideways for its level, double-click to mute"></canvas>
+      <div class="cells" id="p-voice"></div>
+    </section>
+
+    <section class="operator" aria-label="Operator">
+      <div class="bar">
+        <h2>Operator</h2>
+        <div class="tabs" id="op-tabs" role="group" aria-label="Select operator"></div>
+        <span class="role" id="op-role"></span>
+        <span class="gap"></span>
+        <button id="osc-mode-btn" title="Track the keyboard, or hold one frequency">Ratio</button>
+        <button id="mute-btn">Mute</button>
+      </div>
+      <canvas id="env" class="env" aria-hidden="true"></canvas>
+      <div class="cells four" id="p-env"></div>
+      <div class="cells four" id="p-op"></div>
+    </section>
+
+    <section class="quarter">
+      <div class="bar"><h2>LFO</h2><span class="gap"></span><button id="lfo-sync-btn" title="Restart the LFO on every key">Key sync</button></div>
+      <div class="cells two" id="p-lfo"></div>
+    </section>
+    <section class="quarter">
+      <div class="bar"><h2>Pitch envelope</h2></div>
+      <canvas id="pitch-env" class="env small" aria-hidden="true"></canvas>
+      <div class="cells four" id="p-pitch"></div>
+    </section>
+    <section class="quarter">
+      <div class="bar"><h2>Play</h2><span class="gap"></span>
+        <button id="mono-btn" title="One note at a time, legato">Mono</button>
+        <button id="arp-btn">Arp</button>
+        <button id="latch-btn" title="Keep the arpeggio going after you let go">Latch</button></div>
+      <div class="cells two" id="p-play"></div>
+    </section>
+    <section class="quarter">
+      <div class="bar"><h2>Effects</h2><span class="gap"></span><select id="fx-preset" aria-label="Effects preset"></select></div>
+      <div class="cells two" id="p-fx"></div>
+    </section>
+  </main>
+
+  <footer class="dock">
+    <div class="wheels">
+      <div class="wheel" id="bend" role="slider" aria-label="Pitch bend" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0"><i></i><span>Bend</span></div>
+      <div class="wheel" id="mod" role="slider" aria-label="Modulation" aria-valuemin="0" aria-valuemax="127" aria-valuenow="0"><i></i><span>Mod</span></div>
+    </div>
+    <div class="octave">
+      <button id="oct-up" class="key-btn" aria-label="Octave up" title="Octave up (=)">▲</button>
+      <span id="voice-count" title="Voices sounding">0</span>
+      <button id="oct-down" class="key-btn" aria-label="Octave down" title="Octave down (−)">▼</button>
+    </div>
+    <div class="keys" id="keys"></div>
+  </footer>
+</div>
+
+<dialog id="algo-chart" aria-label="Algorithm chart">
+  <div class="bar"><h2>Algorithms</h2><span class="gap"></span><button id="chart-close">Close</button></div>
+  <div class="chart" id="chart"></div>
+</dialog>
+
+<script type="module" src="js/main.js"></script>
 </body>
 </html>

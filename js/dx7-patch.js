@@ -50,29 +50,97 @@ export function createDefaultPatch() {
   return patch;
 }
 
-// Parse a 32-voice SysEx bulk dump (4104 bytes total, 128 bytes per voice packed)
+// Read a .SYX file: a 32-voice bank (packed), a single-voice dump (unpacked),
+// or a headerless 4096-byte bank. Files that hold several messages back to back
+// are searched for the first usable one. Returns [] when there is nothing here.
 export function parseSyxBank(data) {
-  const patches = [];
-
-  // Validate SysEx header
-  // F0 43 00 09 20 00 ... F7
-  let offset = 0;
-  if (data[0] === 0xF0) {
-    // Skip SysEx header (6 bytes typically)
-    if (data[1] === 0x43 && data[3] === 0x09) {
-      offset = 6;
-    } else {
-      offset = 6; // Try anyway
-    }
+  for (let at = 0; at + 6 <= data.length; at++) {
+    if (data[at] !== 0xF0 || data[at + 1] !== 0x43) continue;
+    if (data[at + 3] === 0x09 && data.length >= at + 6 + 4096) return parsePackedBank(data, at + 6);
+    if (data[at + 3] === 0x00 && data.length >= at + 6 + 155) return [parseUnpackedVoice(data, at + 6)];
   }
+  if (data.length === 4096 && data.every((b) => b < 128)) return parsePackedBank(data, 0);
+  return [];
+}
 
-  for (let v = 0; v < 32; v++) {
-    const voiceOffset = offset + v * 128;
-    if (voiceOffset + 128 > data.length) break;
-    patches.push(parsePackedVoice(data, voiceOffset));
+function parsePackedBank(data, offset) {
+  return Array.from({ length: 32 }, (_, v) => parsePackedVoice(data, offset + v * 128));
+}
+
+// Single-voice dump: the same parameters with one byte each. Repack it so that
+// there is one decoder to get right.
+function parseUnpackedVoice(data, offset) {
+  const d = (i) => data[offset + i] & 0x7F;
+  const out = new Uint8Array(128);
+  for (let op = 0; op < 6; op++) {
+    const i = op * 21, o = op * 17;
+    for (let k = 0; k < 11; k++) out[o + k] = d(i + k);
+    out[o + 11] = (d(i + 11) & 3) | ((d(i + 12) & 3) << 2);
+    out[o + 12] = (d(i + 13) & 7) | ((d(i + 20) & 15) << 3);
+    out[o + 13] = (d(i + 14) & 3) | ((d(i + 15) & 7) << 2);
+    out[o + 14] = d(i + 16);
+    out[o + 15] = (d(i + 17) & 1) | ((d(i + 18) & 31) << 1);
+    out[o + 16] = d(i + 19);
   }
+  for (let k = 0; k < 9; k++) out[102 + k] = d(126 + k);
+  out[111] = (d(135) & 7) | ((d(136) & 1) << 3);
+  for (let k = 0; k < 4; k++) out[112 + k] = d(137 + k);
+  out[116] = (d(141) & 1) | ((d(142) & 7) << 1) | ((d(143) & 7) << 4);
+  for (let k = 0; k < 11; k++) out[117 + k] = d(144 + k);
+  return parsePackedVoice(out, 0);
+}
 
-  return patches;
+// Pack one patch into the DX7's 128-byte voice format.
+export function packVoice(patch) {
+  const out = new Uint8Array(128);
+  patch.ops.forEach((op, i) => {
+    // ops[] is in msfa/Dexed order (ops[0] = OP6), which is the SysEx order too.
+    out.set([
+      op.egRate1, op.egRate2, op.egRate3, op.egRate4,
+      op.egLevel1, op.egLevel2, op.egLevel3, op.egLevel4,
+      op.kbdLevelScaleBP, op.kbdLevelScaleLD, op.kbdLevelScaleRD,
+      (op.kbdLevelScaleLC & 3) | ((op.kbdLevelScaleRC & 3) << 2),
+      (op.kbdRateScaling & 7) | ((op.detune & 15) << 3),
+      (op.ampModSens & 3) | ((op.velSensitivity & 7) << 2),
+      op.outputLevel,
+      (op.oscMode & 1) | ((op.freqCoarse & 31) << 1),
+      op.freqFine,
+    ], i * 17);
+  });
+  out.set([
+    patch.pitchEgR1, patch.pitchEgR2, patch.pitchEgR3, patch.pitchEgR4,
+    patch.pitchEgL1, patch.pitchEgL2, patch.pitchEgL3, patch.pitchEgL4,
+    patch.algorithm & 31,
+    (patch.feedback & 7) | (patch.oscSync ? 8 : 0),
+    patch.lfoSpeed, patch.lfoDelay, patch.lfoPitchModDepth, patch.lfoAmpModDepth,
+    (patch.lfoSync ? 1 : 0) | ((patch.lfoWave & 7) << 1) | ((patch.pitchModSens & 7) << 4),
+    patch.transpose,
+  ], 102);
+  // Ten characters is all there is. Closing up the spaces first keeps
+  // "Elec Piano 1" and "Elec Piano 2" apart.
+  let name = patch.name || '';
+  if (name.length > 10) name = name.replace(/ /g, '');
+  name = name.padEnd(10).slice(0, 10);
+  for (let i = 0; i < 10; i++) {
+    const c = name.charCodeAt(i);
+    out[118 + i] = c >= 32 && c < 127 ? c : 32;
+  }
+  return out.map((b) => b & 0x7F);
+}
+
+export const unpackVoice = (bytes) => parsePackedVoice(bytes, 0);
+
+// A standard 4104-byte bank dump, readable by a DX7, Dexed and everything else.
+// Banks of fewer than 32 voices are filled out with INIT VOICE.
+export function packBank(patches) {
+  const data = new Uint8Array(4104);
+  data.set([0xF0, 0x43, 0x00, 0x09, 0x20, 0x00]);
+  for (let v = 0; v < 32; v++) data.set(packVoice(patches[v] || createDefaultPatch()), 6 + v * 128);
+  let sum = 0;
+  for (let i = 6; i < 4102; i++) sum += data[i];
+  data[4102] = -sum & 0x7F;
+  data[4103] = 0xF7;
+  return data;
 }
 
 // Parse a single packed voice (128 bytes, as in 32-voice bulk dump)
@@ -230,6 +298,10 @@ function mkPatch(name, algo, fb, ops, globals) {
   // full-level INIT sine rides along with the sound.
   p.ops[5].outputLevel = 0;
   for (let i = 0; i < 6; i++) if (ops[i]) setOp(p, i, ops[i]);
+  // Give the mod wheel something to do. These two are silent on their own, as
+  // the patch's own pitch depth is zero; the wheel then brings in a 6 Hz vibrato.
+  p.pitchModSens = 2;
+  p.lfoSpeed = 45;
   if (globals) Object.assign(p, globals);
   return p;
 }

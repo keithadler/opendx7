@@ -3,11 +3,13 @@
 // Minimal Standard MIDI File player
 
 export class MidiPlayer {
-  constructor(noteOn, noteOff, onCC) {
+  constructor(noteOn, noteOff, onCC, onEnd) {
     this.noteOn = noteOn;   // (note, velocity) => void
     this.noteOff = noteOff; // (note) => void
     this.onCC = onCC;       // optional (cc, value) => void — sustain etc.
+    this.onEnd = onEnd;     // optional () => void — finished or stopped
     this.playing = false;
+    this.sounding = new Set();
     this.events = [];
     this._timeout = null;
     this._idx = 0;
@@ -17,7 +19,15 @@ export class MidiPlayer {
   async loadUrl(url) {
     const resp = await fetch(url);
     const buf = await resp.arrayBuffer();
-    this.events = parseMidi(new Uint8Array(buf));
+    this.load(new Uint8Array(buf));
+  }
+
+  load(bytes) { this.events = parseMidi(bytes); }
+
+  // 0 to 1
+  get progress() {
+    const last = this.events[this.events.length - 1];
+    return this.playing && last ? Math.min(1, (performance.now() - this._startTime) / 1000 / last.time) : 0;
   }
 
   play() {
@@ -30,26 +40,27 @@ export class MidiPlayer {
   }
 
   stop() {
+    const was = this.playing;
     this.playing = false;
     if (this._timeout) { clearTimeout(this._timeout); this._timeout = null; }
     // All notes off, pedal up
-    for (let n = 0; n < 128; n++) this.noteOff(n);
+    for (const n of [...this.sounding]) this.noteOff(n);
+    this.sounding.clear();
     if (this.onCC) this.onCC(64, 0);
+    if (was && this.onEnd) this.onEnd();
   }
 
   _scheduleNext() {
-    if (!this.playing || this._idx >= this.events.length) {
-      this.playing = false;
-      return;
-    }
+    if (!this.playing) return;
+    if (this._idx >= this.events.length) { this.stop(); return; }
     const evt = this.events[this._idx];
     const elapsed = performance.now() - this._startTime;
     const delay = Math.max(0, evt.time * 1000 - elapsed);
 
     this._timeout = setTimeout(() => {
       if (!this.playing) return;
-      if (evt.type === 'noteOn') this.noteOn(evt.note, evt.velocity);
-      else if (evt.type === 'noteOff') this.noteOff(evt.note);
+      if (evt.type === 'noteOn') { this.sounding.add(evt.note); this.noteOn(evt.note, evt.velocity); }
+      else if (evt.type === 'noteOff') { this.sounding.delete(evt.note); this.noteOff(evt.note); }
       else if (evt.type === 'cc' && this.onCC) this.onCC(evt.cc, evt.value);
       this._idx++;
       this._scheduleNext();
