@@ -602,7 +602,8 @@ function bindWheel(id, move, release) {
 // ============================================================
 // MIDI in
 // ============================================================
-async function connectMidi() {
+// quiet: the automatic reconnect at startup. It speaks up only if it finds something.
+async function connectMidi(quiet = false) {
   if (!navigator.requestMIDIAccess) { flash('NO MIDI SUPPORT', 'Try Chrome or Firefox', 4000); return; }
   try {
     const access = await navigator.requestMIDIAccess();
@@ -615,8 +616,8 @@ async function connectMidi() {
     };
     access.onstatechange = bind;
     const inputs = bind();
-    flash(inputs.length ? 'MIDI CONNECTED' : 'NO MIDI DEVICE YET', inputs[0]?.name || 'Plug one in', 2500);
-  } catch { flash('MIDI BLOCKED', 'Allow it in browser', 4000); }
+    if (inputs.length || !quiet) flash(inputs.length ? 'MIDI CONNECTED' : 'NO MIDI DEVICE YET', inputs[0]?.name || 'Plug one in', 2500);
+  } catch { if (!quiet) flash('MIDI BLOCKED', 'Allow it in browser', 4000); }
 }
 function onMidi({ data: [status, a, b] }) {
   switch (status & 0xF0) {
@@ -680,7 +681,7 @@ function bindButtons() {
     catch { flash('LINK IN ADDRESS BAR', 'Copy it from there', 3000); }
   });
   on('panic-btn', 'click', () => { panic(); flash('ALL QUIET'); });
-  on('midi-btn', 'click', connectMidi);
+  on('midi-btn', 'click', () => connectMidi());
   on('rec-btn', 'click', async () => {
     const b = $('rec-btn');
     if (recording) {
@@ -785,5 +786,5 @@ if (shared) flash('SHARED SOUND', patch.name, 3000);
 runStage();
 
 // Reconnect silently if MIDI was allowed before; otherwise wait to be asked.
-navigator.permissions?.query({ name: 'midi' }).then((p) => { if (p.state === 'granted') connectMidi(); }).catch(() => {});
+navigator.permissions?.query({ name: 'midi' }).then((p) => { if (p.state === 'granted') connectMidi(true); }).catch(() => {});
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js');
